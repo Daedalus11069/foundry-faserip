@@ -50,11 +50,10 @@ import {
 import type { Talent } from "../../types";
 import {
   executeCombatAttack,
-  applyPendingDamages,
+  executeComboSequence,
   applyHitStatDebuff,
   applyHitDamageBuff,
-  applyHitDamageOverTime,
-  type PendingDamage
+  applyHitDamageOverTime
 } from "../../combat/combat-flow";
 import type {
   EffectsData,
@@ -703,81 +702,37 @@ async function rollAttribute(attrKey: string, skipTalents: boolean = false) {
       // Handle combo attacks
       if (comboResult.comboCount > 1) {
         // Execute multiple attacks with distributed karma
-        const allPendingDamages: PendingDamage[] = [];
-        let comboFailed = false;
-        let comboBotchCount = 0; // Track botches within this combo
-        let attacksCompleted = 0;
-
-        for (let i = 0; i < comboResult.comboCount; i++) {
-          const attackKarma = comboResult.attackKarmaSettings[i];
-
-          const result = await executeCombatAttack({
-            attacker: actor as any,
-            attackAttribute: "fighting",
-            attackType: "melee",
-            effectType: "damage",
-            powerName: "Unarmed Strike",
-            powerRank: strengthRank,
-            damageType: undefined,
-            talentNames: talentNames.length > 0 ? talentNames : undefined,
-            talentCS: talentCS > 0 ? talentCS : undefined,
-            karmaColumnShifts: attackKarma?.columnShifts ?? 0,
-            karmaResultShift: attackKarma?.resultShift ?? 0,
-            manualChartShift: comboResult.manualChartShift ?? 0,
-            damageRankBump: comboResult.damageRankBump ?? 0,
-            targetArmorOnly: comboResult.targetArmorOnly || undefined,
-            perAttackKarma: {
-              damageRankShift: attackKarma?.damageRankShift ?? 0,
-              damageBonus: attackKarma?.damageBonus ?? 0
-            },
-            actionsBeforeThisCombo: actionsBeforeUnarmed,
-            comboIndex: i + 1,
-            comboTotal: comboResult.comboCount,
-            deferDamageApplication: true, // Defer damage for cumulative application
-            comboBotchCount // Pass current botch count
-          });
-
-          if (result === null || result.attackRollTotal === null) {
-            comboFailed = true;
-            break;
+        const comboOutcome = await executeComboSequence({
+          attacker: actor as any,
+          comboCount: comboResult.comboCount,
+          actionsBefore: actionsBeforeUnarmed,
+          buildAttack: i => {
+            const attackKarma = comboResult.attackKarmaSettings[i];
+            return {
+              attack: {
+                attackAttribute: "fighting",
+                attackType: "melee",
+                effectType: "damage",
+                powerName: "Unarmed Strike",
+                powerRank: strengthRank,
+                damageType: undefined,
+                talentNames: talentNames.length > 0 ? talentNames : undefined,
+                talentCS: talentCS > 0 ? talentCS : undefined,
+                karmaColumnShifts: attackKarma?.columnShifts ?? 0,
+                karmaResultShift: attackKarma?.resultShift ?? 0,
+                manualChartShift: comboResult.manualChartShift ?? 0,
+                damageRankBump: comboResult.damageRankBump ?? 0,
+                targetArmorOnly: comboResult.targetArmorOnly || undefined,
+                perAttackKarma: {
+                  damageRankShift: attackKarma?.damageRankShift ?? 0,
+                  damageBonus: attackKarma?.damageBonus ?? 0
+                },
+              }
+            };
           }
+        });
 
-          attacksCompleted++;
-
-          // Update botch count from result
-          comboBotchCount = result.comboBotchCount;
-
-          if (result.attackRollTotal <= 5) {
-            // Show message about combo break
-            await ChatMessage.create({
-              speaker: ChatMessage.getSpeaker({ actor }),
-              content: `<div class="fsr-combat-message" style="background: #991b1b; color: #fca5a5; padding: 0.5rem; border-radius: 4px;">
-                <strong>Botch! Combo Broken!</strong>
-                <p style="margin: 0.25rem 0 0 0; font-size: 0.9rem;">${actor.name}'s attack botched on attack ${i + 1} of ${comboResult.comboCount}. Remaining attacks cancelled.</p>
-              </div>`
-            });
-            comboFailed = true;
-            break;
-          }
-
-          // Accumulate pending damages
-          if (result.pendingDamages && result.pendingDamages.length > 0) {
-            allPendingDamages.push(...result.pendingDamages);
-          }
-
-          // Brief delay between attacks for readability
-          if (i < comboResult.comboCount - 1) {
-            await new Promise(resolve => setTimeout(resolve, 500));
-          }
-        }
-
-        // Apply all accumulated damage at the end (if combo completed)
-        if (!comboFailed && allPendingDamages.length > 0) {
-          await new Promise(resolve => setTimeout(resolve, 500));
-          await applyPendingDamages(actor as any, allPendingDamages);
-        }
-
-        addActions(attacksCompleted);
+        addActions(comboOutcome.actionsCompleted);
 
         // Show exhaustion warning if combo reached Poor or below
         if (comboResult.hasExhaustion) {
@@ -1090,100 +1045,44 @@ async function rollMultiWeaponAttack(weaponList: Weapon[]) {
 
   // Outer loop: combo actions (each action incurs the standard -N CS combo penalty)
   // Inner loop: weapons within the action (all fire at the same combo penalty)
-  const allPendingDamages: PendingDamage[] = [];
-  let comboFailed = false;
-  let comboBotchCount = 0;
-  let actionsCompleted = 0;
-
-  for (let i = 0; i < comboResult.comboCount; i++) {
-    const attackKarma = comboResult.attackKarmaSettings[i];
-
-    for (let j = 0; j < weaponCount; j++) {
+  const comboOutcome = await executeComboSequence({
+    attacker: actor as any,
+    comboCount: comboResult.comboCount,
+    armCount: weaponCount,
+    actionsBefore: actionsBeforeMultiWeapon,
+    buildAttack: (i, j) => {
+      const attackKarma = comboResult.attackKarmaSettings[i];
       const weapon = weaponList[j];
-
-      const result = await executeCombatAttack({
-        attacker: actor as any,
-        attackAttribute: "fighting" as const,
-        attackType: "melee" as const,
-        effectType: "damage" as const,
-        powerName: `${weapon.name} (Arm ${j + 1}/${weaponCount})`,
-        powerRank: damageRanks[j],
-        // Deferred/cumulative combo damage only supports a single type per
-        // hit - use the weapon's first listed damage type (default Physical).
-        damageType: weapon.damageTypes?.[0] ?? DamageType.Physical,
-        armorPiercing: weapon.armorPiercing,
-        talentNames: appliedTalentNames.length > 0 ? appliedTalentNames : undefined,
-        talentCS: talentCS > 0 ? talentCS : undefined,
-        karmaColumnShifts: attackKarma?.columnShifts ?? 0,
-        karmaResultShift: attackKarma?.resultShift ?? 0,
-        targetArmorOnly: comboResult.targetArmorOnly || undefined,
-        manualChartShift: comboResult.manualChartShift ?? 0,
-        damageRankBump: comboResult.damageRankBump ?? 0,
-        perAttackKarma: {
-          damageRankShift: attackKarma?.damageRankShift ?? 0,
-          damageBonus: attackKarma?.damageBonus ?? 0
+      return {
+        attack: {
+          attackAttribute: "fighting" as const,
+          attackType: "melee" as const,
+          effectType: "damage" as const,
+          powerName: `${weapon.name} (Arm ${j + 1}/${weaponCount})`,
+          powerRank: damageRanks[j],
+          // Deferred/cumulative combo damage only supports a single type per
+          // hit - use the weapon's first listed damage type (default Physical).
+          damageType: weapon.damageTypes?.[0] ?? DamageType.Physical,
+          armorPiercing: weapon.armorPiercing,
+          talentNames: appliedTalentNames.length > 0 ? appliedTalentNames : undefined,
+          talentCS: talentCS > 0 ? talentCS : undefined,
+          karmaColumnShifts: attackKarma?.columnShifts ?? 0,
+          karmaResultShift: attackKarma?.resultShift ?? 0,
+          targetArmorOnly: comboResult.targetArmorOnly || undefined,
+          manualChartShift: comboResult.manualChartShift ?? 0,
+          damageRankBump: comboResult.damageRankBump ?? 0,
+          perAttackKarma: {
+            damageRankShift: attackKarma?.damageRankShift ?? 0,
+            damageBonus: attackKarma?.damageBonus ?? 0
+          },
+          // comboIndex = action index so all weapons in the same action share the penalty
         },
-        // comboIndex = action index so all weapons in the same action share the penalty
-        actionsBeforeThisCombo: actionsBeforeMultiWeapon,
-        comboIndex: i + 1,
-        comboTotal: comboResult.comboCount,
-        deferDamageApplication: true,
-        comboBotchCount
-      });
-
-      if (result === null || result.attackRollTotal === null) {
-        console.warn(
-          `[FASERIP] Multi-weapon combo aborted silently: executeCombatAttack returned ${result === null ? "null" : "attackRollTotal null"} on ${weapon.name} (arm ${j + 1}/${weaponCount}), action ${i + 1}/${comboResult.comboCount}.`
-        );
-        await ChatMessage.create({
-          speaker: ChatMessage.getSpeaker({ actor }),
-          content: `<div class="fsr-combat-message" style="background: #6b7280; color: #e5e7eb; padding: 0.5rem; border-radius: 4px;">
-            <strong>Attack Cancelled</strong>
-            <p style="margin: 0.25rem 0 0 0; font-size: 0.9rem;">${actor.name}'s ${weapon.name} (arm ${j + 1}/${weaponCount}) did not resolve on action ${i + 1}/${comboResult.comboCount}. Remaining attacks cancelled.</p>
-          </div>`
-        });
-        comboFailed = true;
-        break;
-      }
-
-      comboBotchCount = result.comboBotchCount;
-
-      if (result.attackRollTotal <= 5) {
-        await ChatMessage.create({
-          speaker: ChatMessage.getSpeaker({ actor }),
-          content: `<div class="fsr-combat-message" style="background: #991b1b; color: #fca5a5; padding: 0.5rem; border-radius: 4px;">
-            <strong>Botch! Combo Broken!</strong>
-            <p style="margin: 0.25rem 0 0 0; font-size: 0.9rem;">${actor.name}'s ${weapon.name} (arm ${j + 1}/${weaponCount}) botched on action ${i + 1}/${comboResult.comboCount}. Remaining attacks cancelled.</p>
-          </div>`
-        });
-        comboFailed = true;
-        break;
-      }
-
-      if (result.pendingDamages && result.pendingDamages.length > 0) {
-        allPendingDamages.push(...result.pendingDamages);
-      }
-
-      if (j < weaponCount - 1) {
-        await new Promise(resolve => setTimeout(resolve, 500));
-      }
+        label: weapon.name
+      };
     }
+  });
 
-    if (comboFailed) break;
-
-    actionsCompleted++;
-
-    if (i < comboResult.comboCount - 1) {
-      await new Promise(resolve => setTimeout(resolve, 500));
-    }
-  }
-
-  if (allPendingDamages.length > 0) {
-    await new Promise(resolve => setTimeout(resolve, 500));
-    await applyPendingDamages(actor as any, allPendingDamages);
-  }
-
-  addActions(actionsCompleted);
+  addActions(comboOutcome.actionsCompleted);
 
   if (comboResult.hasExhaustion) {
     await ChatMessage.create({
@@ -1338,102 +1237,46 @@ async function rollAllEquippedWeapons() {
   // Outer loop: combo actions. Inner loop: every equipped weapon, each
   // firing with its own attribute/type/damage rank but sharing the action's
   // combo penalty and karma settings.
-  const allPendingDamages: PendingDamage[] = [];
-  let comboFailed = false;
-  let comboBotchCount = 0;
-  let actionsCompleted = 0;
-
-  for (let i = 0; i < comboResult.comboCount; i++) {
-    const attackKarma = comboResult.attackKarmaSettings[i];
-
-    for (let j = 0; j < weaponCount; j++) {
+  const comboOutcome = await executeComboSequence({
+    attacker: actor as any,
+    comboCount: comboResult.comboCount,
+    armCount: weaponCount,
+    actionsBefore: actionsBefore,
+    buildAttack: (i, j) => {
+      const attackKarma = comboResult.attackKarmaSettings[i];
       const weapon = equipped[j];
       const { names: talentNames, cs: talentCS } = getWeaponTalents(weapon);
-
-      const result = await executeCombatAttack({
-        attacker: actor as any,
-        attackAttribute: weapon.stat,
-        attackType: weapon.type,
-        effectType: "damage" as const,
-        powerName: `${weapon.name} (Arm ${j + 1}/${weaponCount})`,
-        powerRank: getWeaponDamageRankFor(weapon),
-        // Deferred/cumulative combo damage only supports a single type per
-        // hit - use the weapon's first listed damage type (default Physical).
-        damageType: weapon.damageTypes?.[0] ?? DamageType.Physical,
-        armorPiercing: weapon.armorPiercing,
-        talentNames: talentNames.length > 0 ? talentNames : undefined,
-        talentCS: talentCS > 0 ? talentCS : undefined,
-        karmaColumnShifts: attackKarma?.columnShifts ?? 0,
-        karmaResultShift: attackKarma?.resultShift ?? 0,
-        targetArmorOnly: comboResult.targetArmorOnly || undefined,
-        manualChartShift: comboResult.manualChartShift ?? 0,
-        damageRankBump: comboResult.damageRankBump ?? 0,
-        perAttackKarma: {
-          damageRankShift: attackKarma?.damageRankShift ?? 0,
-          damageBonus: attackKarma?.damageBonus ?? 0
+      return {
+        attack: {
+          attackAttribute: weapon.stat,
+          attackType: weapon.type,
+          effectType: "damage" as const,
+          powerName: `${weapon.name} (Arm ${j + 1}/${weaponCount})`,
+          powerRank: getWeaponDamageRankFor(weapon),
+          // Deferred/cumulative combo damage only supports a single type per
+          // hit - use the weapon's first listed damage type (default Physical).
+          damageType: weapon.damageTypes?.[0] ?? DamageType.Physical,
+          armorPiercing: weapon.armorPiercing,
+          talentNames: talentNames.length > 0 ? talentNames : undefined,
+          talentCS: talentCS > 0 ? talentCS : undefined,
+          karmaColumnShifts: attackKarma?.columnShifts ?? 0,
+          karmaResultShift: attackKarma?.resultShift ?? 0,
+          targetArmorOnly: comboResult.targetArmorOnly || undefined,
+          manualChartShift: comboResult.manualChartShift ?? 0,
+          damageRankBump: comboResult.damageRankBump ?? 0,
+          perAttackKarma: {
+            damageRankShift: attackKarma?.damageRankShift ?? 0,
+            damageBonus: attackKarma?.damageBonus ?? 0
+          },
+          multiHit: weapon.multiHit || false,
+          ...pickEffects(weapon),
         },
-        multiHit: weapon.multiHit || false,
-        ...pickEffects(weapon),
-        actionsBeforeThisCombo: actionsBefore,
-        comboIndex: i + 1,
-        comboTotal: comboResult.comboCount,
-        deferDamageApplication: true,
-        comboBotchCount
-      });
-
-      if (result === null || result.attackRollTotal === null) {
-        console.warn(
-          `[FASERIP] Roll All Equipped combo aborted silently: executeCombatAttack returned ${result === null ? "null" : "attackRollTotal null"} on ${weapon.name} (arm ${j + 1}/${weaponCount}), action ${i + 1}/${comboResult.comboCount}.`
-        );
-        await ChatMessage.create({
-          speaker: ChatMessage.getSpeaker({ actor }),
-          content: `<div class="fsr-combat-message" style="background: #6b7280; color: #e5e7eb; padding: 0.5rem; border-radius: 4px;">
-            <strong>Attack Cancelled</strong>
-            <p style="margin: 0.25rem 0 0 0; font-size: 0.9rem;">${actor.name}'s ${weapon.name} (arm ${j + 1}/${weaponCount}) did not resolve on action ${i + 1}/${comboResult.comboCount}. Remaining attacks cancelled.</p>
-          </div>`
-        });
-        comboFailed = true;
-        break;
-      }
-
-      comboBotchCount = result.comboBotchCount;
-
-      if (result.attackRollTotal <= 5) {
-        await ChatMessage.create({
-          speaker: ChatMessage.getSpeaker({ actor }),
-          content: `<div class="fsr-combat-message" style="background: #991b1b; color: #fca5a5; padding: 0.5rem; border-radius: 4px;">
-            <strong>Botch! Combo Broken!</strong>
-            <p style="margin: 0.25rem 0 0 0; font-size: 0.9rem;">${actor.name}'s ${weapon.name} (arm ${j + 1}/${weaponCount}) botched on action ${i + 1}/${comboResult.comboCount}. Remaining attacks cancelled.</p>
-          </div>`
-        });
-        comboFailed = true;
-        break;
-      }
-
-      if (result.pendingDamages && result.pendingDamages.length > 0) {
-        allPendingDamages.push(...result.pendingDamages);
-      }
-
-      if (j < weaponCount - 1) {
-        await new Promise(resolve => setTimeout(resolve, 500));
-      }
+        label: weapon.name
+      };
     }
+  });
 
-    if (comboFailed) break;
-
-    actionsCompleted++;
-
-    if (i < comboResult.comboCount - 1) {
-      await new Promise(resolve => setTimeout(resolve, 500));
-    }
-  }
-
-  if (allPendingDamages.length > 0) {
-    await new Promise(resolve => setTimeout(resolve, 500));
-    await applyPendingDamages(actor as any, allPendingDamages);
-  }
-
-  addActions(actionsCompleted);
+  addActions(comboOutcome.actionsCompleted);
 
   if (comboResult.hasExhaustion) {
     await ChatMessage.create({
@@ -1659,85 +1502,40 @@ async function rollWeapon(
   // Handle combo attacks
   if (comboResult.comboCount > 1) {
     // Execute multiple attacks with distributed karma
-    const allPendingDamages: PendingDamage[] = [];
-    let comboFailed = false;
-    let comboBotchCount = 0; // Track botches within this combo
-    let attacksCompleted = 0;
-
-    for (let i = 0; i < comboResult.comboCount; i++) {
-      const attackKarma = comboResult.attackKarmaSettings[i];
-
-      const result = await executeCombatAttack({
-        attacker: actor as any,
-        attackAttribute,
-        attackType,
-        effectType: "damage",
-        powerName: `${weapon.name}${armLabel}`,
-        powerRank: damageRank,
-        damageType: damageTypes[0],
-        damageTypes,
-        armorPiercing: weapon.armorPiercing, // Add armor piercing
-        talentNames: talentNames.length > 0 ? talentNames : undefined,
-        talentCS: talentCS > 0 ? talentCS : undefined,
-        karmaColumnShifts: attackKarma?.columnShifts ?? 0,
-        karmaResultShift: attackKarma?.resultShift ?? 0,
-        manualChartShift: comboResult.manualChartShift ?? 0,
-        damageRankBump: comboResult.damageRankBump ?? 0,
-        targetArmorOnly: comboResult.targetArmorOnly || undefined,
-        perAttackKarma: {
-          damageRankShift: attackKarma?.damageRankShift ?? 0,
-          damageBonus: attackKarma?.damageBonus ?? 0
-        },
-        actionsBeforeThisCombo: actionsBeforeWeapon,
-        comboIndex: i + 1,
-        comboTotal: comboResult.comboCount,
-        multiHit: weapon.multiHit || false, // Add multiHit flag for AoE weapons
-        ...pickEffects(weapon),
-        deferDamageApplication: true, // Defer damage for cumulative application
-        comboBotchCount, // Pass current botch count
-        ...remoteExtras
-      });
-
-      // Check for botch (1-5) or cancellation - break combo immediately
-      if (result === null || result.attackRollTotal === null) {
-        comboFailed = true;
-        break;
+    const comboOutcome = await executeComboSequence({
+      attacker: actor as any,
+      comboCount: comboResult.comboCount,
+      actionsBefore: actionsBeforeWeapon,
+      buildAttack: i => {
+        const attackKarma = comboResult.attackKarmaSettings[i];
+        return {
+          attack: {
+            attackAttribute,
+            attackType,
+            effectType: "damage",
+            powerName: `${weapon.name}${armLabel}`,
+            powerRank: damageRank,
+            damageType: damageTypes[0],
+            damageTypes,
+            armorPiercing: weapon.armorPiercing, // Add armor piercing
+            talentNames: talentNames.length > 0 ? talentNames : undefined,
+            talentCS: talentCS > 0 ? talentCS : undefined,
+            karmaColumnShifts: attackKarma?.columnShifts ?? 0,
+            karmaResultShift: attackKarma?.resultShift ?? 0,
+            manualChartShift: comboResult.manualChartShift ?? 0,
+            damageRankBump: comboResult.damageRankBump ?? 0,
+            targetArmorOnly: comboResult.targetArmorOnly || undefined,
+            perAttackKarma: {
+              damageRankShift: attackKarma?.damageRankShift ?? 0,
+              damageBonus: attackKarma?.damageBonus ?? 0
+            },
+            multiHit: weapon.multiHit || false, // Add multiHit flag for AoE weapons
+            ...pickEffects(weapon),
+            ...remoteExtras
+          }
+        };
       }
-
-      attacksCompleted++;
-
-      // Update botch count from result
-      comboBotchCount = result.comboBotchCount;
-
-      if (result.attackRollTotal <= 5) {
-        // Show message about combo break
-        await ChatMessage.create({
-          speaker: ChatMessage.getSpeaker({ actor }),
-          content: `<div class="fsr-combat-message" style="background: #991b1b; color: #fca5a5; padding: 0.5rem; border-radius: 4px;">
-            <strong>Botch! Combo Broken!</strong>
-            <p style="margin: 0.25rem 0 0 0; font-size: 0.9rem;">${actor.name}'s attack botched on attack ${i + 1} of ${comboResult.comboCount}. Remaining attacks cancelled.</p>
-          </div>`
-        });
-        comboFailed = true;
-        break;
-      }
-
-      // Accumulate pending damages
-      if (result.pendingDamages && result.pendingDamages.length > 0) {
-        allPendingDamages.push(...result.pendingDamages);
-      }
-
-      // Brief delay between attacks for readability
-      if (i < comboResult.comboCount - 1) {
-        await new Promise(resolve => setTimeout(resolve, 500));
-      }
-    }
-
-    // Apply all accumulated damage at the end (if combo completed)
-    if (!comboFailed && allPendingDamages.length > 0) {
-      await new Promise(resolve => setTimeout(resolve, 500));
-      await applyPendingDamages(actor as any, allPendingDamages);
-    }
+    });
 
     // Show exhaustion warning if combo reached Poor or below
     if (comboResult.hasExhaustion) {
@@ -1752,7 +1550,7 @@ async function rollWeapon(
       await applyExhaustionStun(actor);
     }
 
-    addActions(attacksCompleted);
+    addActions(comboOutcome.actionsCompleted);
   } else {
     // Single attack
     const firstAttackKarma = comboResult.attackKarmaSettings[0];
@@ -2491,88 +2289,43 @@ async function rollPower(
     // Handle combo attacks (multiple targets with same power)
     if (comboResult.comboCount > 1) {
       // Execute multiple attacks with distributed karma
-      const allPendingDamages: PendingDamage[] = [];
-      let comboFailed = false;
-      let comboBotchCount = 0; // Track botches within this combo
-      let attacksCompleted = 0;
-
-      for (let i = 0; i < comboResult.comboCount; i++) {
-        const attackKarma = comboResult.attackKarmaSettings[i];
-
-        const result = await executeCombatAttack({
-          attacker: actor as any,
-          attackAttribute,
-          attackType,
-          effectType: power.effectType || "none",
-          powerName: power.name,
-          powerRank: rank,
-          damageRoll: `1d${rankValue}`,
-          // Deferred/cumulative combo damage only supports a single type -
-          // use the power's first listed damage type.
-          damageType:
-            power.damageTypes?.[0] ??
-            (power.damageType !== "none" ? power.damageType : undefined),
-          talentNames: talentNames.length > 0 ? talentNames : undefined,
-          talentCS: totalCS > 0 ? totalCS : undefined,
-          // Pass karma settings from combo dialog
-          karmaColumnShifts: attackKarma?.columnShifts ?? 0,
-          targetArmorOnly: comboResult.targetArmorOnly || undefined,
-          karmaResultShift: attackKarma?.resultShift ?? 0,
-          manualChartShift: comboResult.manualChartShift ?? 0,
-          actionsBeforeThisCombo: actionsBeforePower,
-          comboIndex: i + 1,
-          comboTotal: comboResult.comboCount,
-          multiHit: power.multiHit || false,
-          armorPiercing: power.armorPiercing, // Add armor piercing
-          leechPercent: power.leechPercent || undefined,
-          ...pickEffects(power),
-          deferDamageApplication: true, // Defer damage for cumulative application
-          comboBotchCount, // Pass current botch count
-          ...remoteExtras
-        });
-
-        // Check for botch (1-5) or cancellation - break combo immediately
-        if (result === null || result.attackRollTotal === null) {
-          comboFailed = true;
-          break;
+      const comboOutcome = await executeComboSequence({
+        attacker: actor as any,
+        comboCount: comboResult.comboCount,
+        actionsBefore: actionsBeforePower,
+        buildAttack: i => {
+          const attackKarma = comboResult.attackKarmaSettings[i];
+          return {
+            attack: {
+              attackAttribute,
+              attackType,
+              effectType: power.effectType || "none",
+              powerName: power.name,
+              powerRank: rank,
+              damageRoll: `1d${rankValue}`,
+              // Deferred/cumulative combo damage only supports a single type -
+              // use the power's first listed damage type.
+              damageType:
+                power.damageTypes?.[0] ??
+                (power.damageType !== "none" ? power.damageType : undefined),
+              talentNames: talentNames.length > 0 ? talentNames : undefined,
+              talentCS: totalCS > 0 ? totalCS : undefined,
+              // Pass karma settings from combo dialog
+              karmaColumnShifts: attackKarma?.columnShifts ?? 0,
+              targetArmorOnly: comboResult.targetArmorOnly || undefined,
+              karmaResultShift: attackKarma?.resultShift ?? 0,
+              manualChartShift: comboResult.manualChartShift ?? 0,
+              multiHit: power.multiHit || false,
+              armorPiercing: power.armorPiercing, // Add armor piercing
+              leechPercent: power.leechPercent || undefined,
+              ...pickEffects(power),
+              ...remoteExtras
+            }
+          };
         }
+      });
 
-        attacksCompleted++;
-
-        // Update botch count from result
-        comboBotchCount = result.comboBotchCount;
-
-        if (result.attackRollTotal <= 5) {
-          // Show message about combo break
-          await ChatMessage.create({
-            speaker: ChatMessage.getSpeaker({ actor }),
-            content: `<div class="fsr-combat-message" style="background: #991b1b; color: #fca5a5; padding: 0.5rem; border-radius: 4px;">
-              <strong>Botch! Combo Broken!</strong>
-              <p style="margin: 0.25rem 0 0 0; font-size: 0.9rem;">${actor.name}'s attack botched on attack ${i + 1} of ${comboResult.comboCount}. Remaining attacks cancelled.</p>
-            </div>`
-          });
-          comboFailed = true;
-          break;
-        }
-
-        // Accumulate pending damages
-        if (result.pendingDamages && result.pendingDamages.length > 0) {
-          allPendingDamages.push(...result.pendingDamages);
-        }
-
-        // Brief delay between attacks for readability
-        if (i < comboResult.comboCount - 1) {
-          await new Promise(resolve => setTimeout(resolve, 500));
-        }
-      }
-
-      // Apply all accumulated damage at the end (if combo completed)
-      if (!comboFailed && allPendingDamages.length > 0) {
-        await new Promise(resolve => setTimeout(resolve, 500));
-        await applyPendingDamages(actor as any, allPendingDamages);
-      }
-
-      addActions(attacksCompleted);
+      addActions(comboOutcome.actionsCompleted);
     } else {
       // Single attack with karma from combo dialog
       const firstAttackKarma = comboResult.attackKarmaSettings[0];

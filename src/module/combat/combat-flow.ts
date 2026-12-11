@@ -73,7 +73,7 @@ import {
 /**
  * Data for an attack attempt
  */
-interface AttackData {
+export interface AttackData {
   attacker: FaseripActor;
   attackerToken?: Token;
   targets?: Token[]; // Optional: Explicit targets (for counter attacks, auto-targeting)
@@ -895,6 +895,140 @@ export async function executeCombatAttack(
     await mirrorLinkedAttacks(attackData);
   }
   return result;
+}
+
+/**
+ * Per-hit attack data supplied by a combo caller. The combo plumbing
+ * (attacker, combo index/total, deferral, botch count) is filled in by
+ * executeComboSequence.
+ */
+export type ComboHitAttack = Omit<
+  AttackData,
+  | "attacker"
+  | "comboIndex"
+  | "comboTotal"
+  | "actionsBeforeThisCombo"
+  | "deferDamageApplication"
+  | "comboBotchCount"
+>;
+
+export interface ComboSequenceOptions {
+  attacker: FaseripActor;
+  /** Number of combo actions (each incurs the combo penalty). */
+  comboCount: number;
+  /** Attacks fired per action (multi-weapon). Defaults to 1. */
+  armCount?: number;
+  /** Actions already taken this turn before the combo began. */
+  actionsBefore: number;
+  /** Build the attack for a given 0-based action and arm. `label` names the weapon in chat messages. */
+  buildAttack: (
+    actionIndex: number,
+    armIndex: number
+  ) => { attack: ComboHitAttack; label?: string };
+}
+
+export interface ComboSequenceResult {
+  /** Actions that were actually rolled (a botched action still counts). */
+  actionsCompleted: number;
+  botched: boolean;
+  cancelled: boolean;
+}
+
+const comboDelay = (ms = 500) =>
+  new Promise(resolve => setTimeout(resolve, ms));
+
+/**
+ * Run a whole combo: roll each hit with deferred damage, stop on a botch or
+ * cancellation, and ALWAYS apply the damage accumulated by the hits that did
+ * land (a later botch must not forfeit earlier hits). Lives here rather than
+ * in the sheets so damage application never depends on a sheet being open.
+ */
+export async function executeComboSequence(
+  opts: ComboSequenceOptions
+): Promise<ComboSequenceResult> {
+  const { attacker, comboCount, actionsBefore, buildAttack } = opts;
+  const armCount = Math.max(1, opts.armCount ?? 1);
+  const allPendingDamages: PendingDamage[] = [];
+  const outcome: ComboSequenceResult = {
+    actionsCompleted: 0,
+    botched: false,
+    cancelled: false
+  };
+  let botchCount = 0;
+
+  const postMessage = (style: string, html: string) =>
+    ChatMessage.create({
+      speaker: ChatMessage.getSpeaker({ actor: attacker }),
+      content: `<div class="fsr-combat-message" style="${style} padding: 0.5rem; border-radius: 4px;">${html}</div>`
+    });
+
+  try {
+    for (
+      let i = 0;
+      i < comboCount && !outcome.botched && !outcome.cancelled;
+      i++
+    ) {
+      let rolledAny = false;
+
+      for (let j = 0; j < armCount; j++) {
+        const { attack, label } = buildAttack(i, j);
+        const where =
+          armCount > 1
+            ? `${attacker.name}'s ${label ?? "attack"} (arm ${j + 1}/${armCount}) %s on action ${i + 1}/${comboCount}.`
+            : `${attacker.name}'s attack %s on attack ${i + 1} of ${comboCount}.`;
+
+        const result = await executeCombatAttack({
+          ...attack,
+          attacker,
+          actionsBeforeThisCombo: actionsBefore,
+          comboIndex: i + 1,
+          comboTotal: comboCount,
+          deferDamageApplication: true,
+          comboBotchCount: botchCount
+        });
+
+        if (result === null || result.attackRollTotal === null) {
+          outcome.cancelled = true;
+          await postMessage(
+            "background: #6b7280; color: #e5e7eb;",
+            `<strong>Attack Cancelled</strong><p style="margin: 0.25rem 0 0 0; font-size: 0.9rem;">${where.replace("%s", "did not resolve")} Remaining attacks cancelled.</p>`
+          );
+          break;
+        }
+
+        rolledAny = true;
+        botchCount = result.comboBotchCount;
+
+        if (result.attackRollTotal <= 5) {
+          outcome.botched = true;
+          await postMessage(
+            "background: #991b1b; color: #fca5a5;",
+            `<strong>Botch! Combo Broken!</strong><p style="margin: 0.25rem 0 0 0; font-size: 0.9rem;">${where.replace("%s", "botched")} Remaining attacks cancelled.</p>`
+          );
+          break;
+        }
+
+        if (result.pendingDamages?.length) {
+          allPendingDamages.push(...result.pendingDamages);
+        }
+
+        if (j < armCount - 1) await comboDelay();
+      }
+
+      if (rolledAny) outcome.actionsCompleted++;
+      if (i < comboCount - 1 && !outcome.botched && !outcome.cancelled) {
+        await comboDelay();
+      }
+    }
+  } finally {
+    // Runs on botch, cancel, or an unexpected error: hits that landed still apply.
+    if (allPendingDamages.length > 0) {
+      await comboDelay();
+      await applyPendingDamages(attacker, allPendingDamages);
+    }
+  }
+
+  return outcome;
 }
 
 /**
