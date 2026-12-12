@@ -29,6 +29,7 @@ import {
   hasActiveDampeningResist,
   grantDampeningResist
 } from "../../utils/power-negation";
+import { requestHealingApplication } from "../../socket/faserip-socket";
 import {
   togglePowerAura,
   isPowerAuraActive
@@ -1913,20 +1914,14 @@ async function rollPower(
           const actualHealing = newValue - oldValue;
 
           if (actualHealing > 0) {
-            // Check if token is unlinked and update accordingly
-            // @ts-expect-error - token.document.actorLink is a boolean
-            if (token && !token.document.actorLink) {
-              // Unlinked token - update token's delta
-              // @ts-expect-error - token.document.actorLink is a boolean
-              await token.document.update({
-                "delta.system.resources.health.value": newValue
-              });
-            } else {
-              // Linked token or no token - update actor
-              await targetActor.update({
-                "system.resources.health.value": newValue
-              });
-            }
+            // Relayed to the GM when the caster doesn't own the target
+            await requestHealingApplication({
+              kind: "health",
+              targetActorId: targetActor.id,
+              // @ts-expect-error - token.id exists on Token placeables
+              targetTokenId: token?.id ?? null,
+              value: newValue
+            });
             targetResult = `<div style="background: rgba(34, 197, 94, 0.15); border-left: 3px solid rgb(34, 197, 94); padding: 0.5rem; margin-top: 0.5rem; border-radius: 4px;">
               <h4 style="color: rgb(34, 197, 94); margin: 0 0 0.25rem 0; font-size: 1em;">${targetActor.name} - Health Restored</h4>
               <p style="margin: 0.25rem 0;">Healed <strong>${actualHealing}</strong> health.</p>
@@ -2002,23 +1997,25 @@ async function rollPower(
                 selectedArmor.isEquippedArmor &&
                 selectedArmor.armorIndex !== undefined
               ) {
-                const clampedValue = Math.min(maxValue, newValue);
-                // Clone the array, update the specific value, then overwrite
-                const newArmors = [...targetActor.system.armors];
-                newArmors[selectedArmor.armorIndex].value = clampedValue;
-                await targetActor.update({
-                  "system.armors": newArmors
+                await requestHealingApplication({
+                  kind: "armor",
+                  targetActorId: targetActor.id,
+                  // @ts-expect-error - token.id exists on Token placeables
+                  targetTokenId: token?.id ?? null,
+                  armorIndex: selectedArmor.armorIndex,
+                  value: Math.min(maxValue, newValue)
                 });
               } else if (
                 !selectedArmor.isEquippedArmor &&
                 selectedArmor.powerIndex !== undefined
               ) {
-                const clampedValue = Math.min(maxValue, newValue);
-                // Clone the array, update the specific value, then overwrite
-                const newPowers = [...targetActor.system.powers];
-                newPowers[selectedArmor.powerIndex].value = clampedValue;
-                await targetActor.update({
-                  "system.powers": newPowers
+                await requestHealingApplication({
+                  kind: "armorPower",
+                  targetActorId: targetActor.id,
+                  // @ts-expect-error - token.id exists on Token placeables
+                  targetTokenId: token?.id ?? null,
+                  powerIndex: selectedArmor.powerIndex,
+                  value: Math.min(maxValue, newValue)
                 });
               }
 

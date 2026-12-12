@@ -252,6 +252,84 @@ export function initializeSocket(): void {
   socket.register("revealBlendedToken", handleRevealBlendedToken);
   socket.register("createEffectRegion", handleCreateEffectRegion);
   socket.register("deleteEffectRegion", handleDeleteEffectRegion);
+  socket.register("applyHealing", handleApplyHealing);
+}
+
+/**
+ * Healing a targeted actor writes to that actor (or, for unlinked tokens, to
+ * its token delta). Players normally can't do either for actors they don't
+ * own, so the write is relayed to the active GM (see requestHealingApplication).
+ */
+export type ApplyHealingData = {
+  targetActorId: string;
+  targetTokenId?: string | null;
+} & (
+  | { kind: "health"; value: number }
+  | { kind: "armor"; armorIndex: number; value: number }
+  | { kind: "armorPower"; powerIndex: number; value: number }
+);
+
+async function handleApplyHealing(data: ApplyHealingData): Promise<boolean> {
+  let token: any;
+  let targetActor: any;
+  if (data.targetTokenId) {
+    token = canvas?.tokens?.placeables.find(
+      (t: Token) => t.id === data.targetTokenId
+    );
+    targetActor = token?.actor;
+  }
+  if (!targetActor) {
+    // @ts-expect-error - Foundry game.actors collection
+    targetActor = game.actors?.get(data.targetActorId);
+  }
+  if (!targetActor) {
+    console.error("FASERIP Socket | Target actor not found for healing");
+    return false;
+  }
+
+  if (data.kind === "health") {
+    if (token && !token.document.actorLink) {
+      await token.document.update({
+        "delta.system.resources.health.value": data.value
+      });
+    } else {
+      await targetActor.update({
+        "system.resources.health.value": data.value
+      });
+    }
+  } else if (data.kind === "armor") {
+    const newArmors = foundry.utils.deepClone(
+      targetActor.system.armors
+    ) as any[];
+    if (!newArmors[data.armorIndex]) return false;
+    newArmors[data.armorIndex].value = data.value;
+    await targetActor.update({ "system.armors": newArmors });
+  } else {
+    const newPowers = foundry.utils.deepClone(
+      targetActor.system.powers
+    ) as any[];
+    if (!newPowers[data.powerIndex]) return false;
+    newPowers[data.powerIndex].value = data.value;
+    await targetActor.update({ "system.powers": newPowers });
+  }
+  return true;
+}
+
+export async function requestHealingApplication(
+  data: ApplyHealingData
+): Promise<boolean> {
+  // @ts-expect-error - Foundry game.user global
+  if (game.user?.isGM || !socket) {
+    return await handleApplyHealing(data);
+  }
+
+  // @ts-expect-error - Foundry game.users global
+  const gm = game.users?.activeGM;
+  if (!gm) {
+    ui.notifications?.error("A GM must be connected to apply healing.");
+    return false;
+  }
+  return !!(await socket.executeAsUser("applyHealing", gm.id, data));
 }
 
 // Re-show any defense prompts left unresolved on actors this user owns from
