@@ -21,6 +21,7 @@ import {
   resolveOptionalActor
 } from "./access";
 import { relayMutationToGM, setRemoteExecutor } from "./hooks";
+import { vetRelaySender } from "./relay-auth";
 import { runOnce } from "./idempotency";
 import type { MutationHandler, MutationResult } from "./mutation-types";
 import { requireObject } from "./validate";
@@ -119,38 +120,13 @@ export async function invokeMutation(
 
 /** Installed once so relayed requests run on the GM's client. */
 export function installRemoteExecutor(): void {
-  setRemoteExecutor(
-    async (callerUserId, authenticated, operation, request) => {
-      try {
-        // @ts-expect-error - Foundry game globals
-        if (!game.user?.isGM) {
-          throw new ApiError(
-            API_ERROR_CODES.NOT_AUTHORIZED,
-            "Relayed API requests may only be executed by a GM client."
-          );
-        }
-        if (!callerUserId) {
-          throw new ApiError(
-            API_ERROR_CODES.NOT_AUTHORIZED,
-            "The requesting user could not be identified."
-          );
-        }
-        if (!authenticated) {
-          console.warn(
-            "FASERIP API | socketlib did not report the sender of a relayed request; " +
-              "trusting the user id in the payload."
-          );
-        }
-        const handler = handlerFor(operation);
-        return await runHere(
-          operation,
-          handler,
-          requireObject(request),
-          callerUserId
-        );
-      } catch (err) {
-        return failure(err, request);
-      }
+  setRemoteExecutor(async (senderId, operation, request) => {
+    try {
+      vetRelaySender(senderId);
+      const handler = handlerFor(operation);
+      return await runHere(operation, handler, requireObject(request), senderId);
+    } catch (err) {
+      return failure(err, request);
     }
-  );
+  });
 }

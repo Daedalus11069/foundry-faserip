@@ -444,6 +444,40 @@ the request is **relayed to the active GM** (needs socketlib and a connected GM;
 otherwise `NO_ACTIVE_GM`). This mirrors native combat, where an attacker's client
 asks the GM to apply damage to a defender it doesn't own.
 
+### Relay sender identity (fails closed)
+
+The GM authorizes a relayed request against the sender id that **socketlib reports**
+(`this.socketdata.userId`) and nothing else — no user id carried in the request is
+ever used. If socketlib does not report a sender, the request is refused with
+`NOT_AUTHORIZED` (the GM console logs it once). The GM also refuses a relayed
+request when the sender is not a known, currently-connected user, when the sender
+is a GM (GMs write directly and never relay, so a forged GM identity gains
+nothing), or when the executing client is not a GM.
+
+### What GM-side validation does and does not enforce
+
+Enforced on the GM for every relayed request:
+
+- **Who:** the sender is a connected non-GM user who owns the named `sourceUuid`
+  (or owns the target).
+- **Targets:** `targetUuid` must resolve to a FASERIP actor; it can be any actor in
+  the world (there is no range, scene or visibility check).
+- **Shape:** all fields are type-checked; unknown operations are refused.
+- **Repeats:** the same `requestId` runs once.
+
+**Not** enforced: that the request corresponds to a real ability use. The attack
+roll happens on the player's client, so the GM cannot recompute a damage `amount`
+from it, and the relay accepts `amount`, `route`, `bypassArmor`,
+`bypassResistance` and `armorPiercing` as supplied. A player who owns a source
+actor can therefore ask for arbitrary damage to any actor. The system's native
+attack flow has the same property (the attacker's client sends the damage number
+to the defender's owner or the GM), so this API is no looser than the sheet, but it
+is not stricter either. **Do not rely on the relay to stop a player who is
+deliberately sending hand-built requests.** Socket-level sender ids are also
+client-supplied in Foundry (the server does not stamp module socket messages), so a
+modified client can claim to be another player; the GM-identity and offline-user
+checks limit that, but cannot eliminate it.
+
 ---
 
 ## Errors
@@ -516,10 +550,12 @@ degradation on).
   arithmetic and the duplicate protection are tested; the Foundry-facing parts
   (socketlib relay, hook broadcast, document writes, `rollAttack` through the
   defense prompt) are not, and should be exercised in your multiplayer QA.
-- **Sender identity on relayed requests** relies on socketlib reporting the sending
-  user. If a socketlib build doesn't, the GM falls back to the user id carried in the
-  payload (and logs a warning), which a modified client could spoof. Treat the API
-  as no stricter than the system's existing socket handlers in that case.
+- **Relayed requests fail closed** if socketlib does not report the sender (see
+  [Relay sender identity](#relay-sender-identity-fails-closed)). If your socketlib
+  build doesn't expose `this.socketdata.userId`, players' cross-ownership
+  mutations return `NOT_AUTHORIZED` until it does; GMs and owners acting on their
+  own actors are unaffected. Relayed requests are **not** checked against a real
+  ability use (damage amount, bypass flags) — see above.
 - **`rollAttack` / `executePower` (damage) include the defender's native defense
   prompt**, so they resolve only when the defending player (or GM) answers. Targets
   must have a token on the active scene. The attack's outcome is reported from the

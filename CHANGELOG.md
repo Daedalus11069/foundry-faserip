@@ -4,6 +4,10 @@ All notable changes to the FASERIP system will be documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- API: relayed GM mutations now fail closed when socketlib cannot report the sender (no payload-supplied user id is trusted); GM, offline and unknown senders are refused over the relay.
+
 ### Added
 
 #### Integration API (`game.faserip.api`, v1.0.0)

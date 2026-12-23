@@ -2,6 +2,8 @@ import { setProperty } from "./setup";
 import { adjustArmor } from "../../src/module/api/armor";
 import { applyDamageToActor } from "../../src/module/utils/damage-application";
 import { runOnce, clearIdempotencyCache } from "../../src/module/api/idempotency";
+import { attachApiSocket, setRemoteExecutor } from "../../src/module/api/hooks";
+import { vetRelaySender } from "../../src/module/api/relay-auth";
 
 let failed = 0;
 function eq(label: string, got: any, want: any) {
@@ -124,6 +126,47 @@ const main = async () => {
     await runOnce("applyDamage", { amount: 1 }, async () => { noId++; return { success: true, applied: true }; });
     await runOnce("applyDamage", { amount: 1 }, async () => { noId++; return { success: true, applied: true }; });
     eq("no requestId -> always executes", noId, 2);
+  }
+
+  // ---- GM relay: fail closed on sender identity -------------------------
+  {
+    const handlers: Record<string, Function> = {};
+    attachApiSocket({ register: (n: string, f: Function) => { handlers[n] = f; }, executeForOthers: async () => {} });
+    const relay = handlers["faseripApiMutation"];
+    const g: any = globalThis;
+    const realErr = console.error; console.error = () => {};
+
+    // 1. no sender reported + a user id smuggled in the payload -> refused, executor never runs
+    let ran = 0;
+    setRemoteExecutor(async () => { ran++; return { success: true, applied: true }; });
+    const r1 = await relay.call({}, "applyDamage", { targetUuid: "T" }, "gm-id");
+    eq("no sender -> NOT_AUTHORIZED", [r1.success, r1.error?.code], [false, "NOT_AUTHORIZED"]);
+    const r1b = await relay.call({ socketdata: {} }, "applyDamage", { targetUuid: "T", userId: "gm-id" });
+    eq("empty socketdata -> refused", [r1b.success, r1b.error?.code, ran], [false, "NOT_AUTHORIZED", 0]);
+    const r1c = await relay.call({ socketdata: { userId: "  " } }, "applyDamage", {});
+    eq("blank sender -> refused", [r1c.success, ran], [false, 0]);
+
+    // 2. reported sender is passed through, and ONLY that id is used
+    let seen: any = null;
+    setRemoteExecutor(async (id: string) => { seen = id; return { success: true, applied: true }; });
+    await relay.call({ socketdata: { userId: "player1" } }, "applyDamage", {}, "gm-id");
+    eq("reported sender used, claimed id ignored", seen, "player1");
+
+    // 3. sender vetting on the GM client
+    const users: Record<string, any> = {
+      p1: { id: "p1", active: true, isGM: false },
+      off: { id: "off", active: false, isGM: false },
+      gm: { id: "gm", active: true, isGM: true }
+    };
+    g.game = { ...(g.game ?? {}), user: { isGM: true, id: "gm" }, users: { get: (id: string) => users[id] } };
+    const vet = (id: string) => { try { return vetRelaySender(id)?.id; } catch (e: any) { return e.code; } };
+    eq("active player accepted", vet("p1"), "p1");
+    eq("unknown sender refused", vet("ghost"), "NOT_AUTHORIZED");
+    eq("offline sender refused", vet("off"), "NOT_AUTHORIZED");
+    eq("GM identity over the relay refused", vet("gm"), "NOT_AUTHORIZED");
+    g.game = { ...g.game, user: { isGM: false, id: "p1" } };
+    eq("non-GM client refuses to execute relays", vet("p1"), "NOT_AUTHORIZED");
+    console.error = realErr;
   }
 
   console.log(failed ? `\n${failed} FAILED` : "\nall passed");
