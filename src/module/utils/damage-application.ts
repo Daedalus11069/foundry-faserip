@@ -19,7 +19,7 @@ export interface DamageComponent {
   amount: number;
 }
 
-interface SoakSource {
+export interface SoakSource {
   grantsArmor?: boolean;
   armorTypes?: string[];
   value?: number;
@@ -47,7 +47,7 @@ const hasTypeValues = (source: SoakSource): boolean =>
  * uses the piece's `typeValues` entry; a legacy piece with no `typeValues`
  * keeps soaking those off the flat `value`, while a piece that configures
  * any type soaks 0 against the types it doesn't list. */
-function getArmorSoak(source: SoakSource, type: DamageType | string): number {
+export function getArmorSoak(source: SoakSource, type: DamageType | string): number {
   // Armor-granting powers soak only their listed types, at the power's value
   if (source.grantsArmor) {
     return source.armorTypes?.includes(type as string) ? (source.value ?? 0) : 0;
@@ -68,7 +68,7 @@ function getArmorSoak(source: SoakSource, type: DamageType | string): number {
 }
 
 /** Item update key for the soak bucket that `type` reads from. */
-function soakUpdateKey(source: SoakSource, type: DamageType | string): string {
+export function soakUpdateKey(source: SoakSource, type: DamageType | string): string {
   if (source.grantsArmor) return "system.value";
   if (type === DamageType.Magic) return "system.magicValue";
   if (type === DamageType.Mental) return "system.mentalValue";
@@ -104,6 +104,125 @@ function degradeArmorSoak(
     source.value = newValue;
   }
   return { newValue, destroyed: newValue === 0 };
+}
+
+/** Per-type armor maximum, mirroring getArmorSoak's bucket selection. Used
+ * when restoring armor so a bucket never exceeds its own cap. */
+export function getArmorMax(source: SoakSource & Record<string, any>, type: DamageType | string): number {
+  if (source.grantsArmor) {
+    return source.armorTypes?.includes(type as string)
+      ? (source.maxValue ?? source.value ?? 0)
+      : 0;
+  }
+  if (type === DamageType.Physical) {
+    return source.physicalValue != null
+      ? (source.physicalMaxValue ?? source.maxValue ?? 0)
+      : (source.maxValue ?? 0);
+  }
+  if (type === DamageType.Magic) return source.magicMaxValue ?? 0;
+  if (type === DamageType.Mental) return source.mentalMaxValue ?? 0;
+  if (hasTypeValues(source)) return source.typeValues![type]?.max ?? 0;
+  return source.maxValue ?? 0;
+}
+
+/** Item-relative update path (under `system.`) of the field holding the
+ * armor value that soaks `type`. Same bucket selection as soakUpdateKey,
+ * without the "system." prefix, so it can also address a power's own fields. */
+export function soakFieldPath(source: SoakSource, type: DamageType | string): string {
+  return soakUpdateKey(source, type).replace(/^system\./, "");
+}
+
+/** Resolve the actor's active form id with the same fallbacks as prepareDerivedData. */
+export function resolveCurrentFormId(system: any): string {
+  let currentFormId = system.currentFormId;
+  if (!currentFormId && system.forms?.length > 0) {
+    const primaryForm = system.forms.find((f: any) => f.isPrimary);
+    currentFormId = primaryForm ? primaryForm.id : system.forms[0].id;
+  }
+  return currentFormId || "default";
+}
+
+/** One piece of armor in a layer: an equipped armor Item, an armor-granting
+ * power, or the Body Armor power. */
+export interface ArmorPiece {
+  source: SoakSource;
+  item?: ArmorItem;
+  kind: "item" | "power" | "bodyArmor";
+  id: string;
+  name: string;
+}
+
+/**
+ * Group the actor's active armor into layers, outermost first. Pieces sharing
+ * a layer add together; Body Armor is the innermost layer. Damage passes outer
+ * to inner. Shared by damage application and the integration API so both see
+ * exactly the same armor.
+ */
+export function collectArmorLayers(
+  actor: FaseripActor,
+  system: any,
+  currentFormId: string
+): ArmorPiece[][] {
+  const bodyArmorPower = (system.powers || []).find(
+    (p: any) =>
+      p.name.toLowerCase().replace(/[\s_-]+/g, "") === "bodyarmor" &&
+      (!p.formIds?.length || p.formIds.includes(currentFormId))
+  );
+
+  // Equipped armor items that apply to the active form
+  const equippedArmorItems = actor.items.filter(
+    (item): item is ArmorItem =>
+      isArmorItem(item) &&
+      item.system.equipped &&
+      (!item.system.formIds?.length ||
+        item.system.formIds.includes(currentFormId))
+  );
+
+  const layerMap = new Map<number, ArmorPiece[]>();
+  for (const item of equippedArmorItems) {
+    const layerNo = item.system.layer ?? 1;
+    const pieces = layerMap.get(layerNo) ?? [];
+    pieces.push({
+      source: item.system as any,
+      item,
+      kind: "item",
+      id: item.id ?? "",
+      name: item.name ?? "Armor"
+    });
+    layerMap.set(layerNo, pieces);
+  }
+  // Armor-granting powers join the layers at their own layer number
+  for (const power of system.powers || []) {
+    if (
+      !isArmorPowerActive(power) ||
+      (power.formIds?.length && !power.formIds.includes(currentFormId))
+    ) {
+      continue;
+    }
+    const layerNo = power.armorLayer ?? 1;
+    const pieces = layerMap.get(layerNo) ?? [];
+    pieces.push({
+      source: power,
+      kind: "power",
+      id: power.id,
+      name: power.name
+    });
+    layerMap.set(layerNo, pieces);
+  }
+  const layers: ArmorPiece[][] = [...layerMap.keys()]
+    .sort((a, b) => a - b)
+    .map(k => layerMap.get(k)!);
+  if (bodyArmorPower) {
+    layers.push([
+      {
+        source: bodyArmorPower,
+        kind: "bodyArmor",
+        id: bodyArmorPower.id,
+        name: bodyArmorPower.name
+      }
+    ]);
+  }
+  return layers;
 }
 
 const PHYSICAL_DEFENSE_ATTRIBUTES = new Set([
@@ -185,6 +304,10 @@ export interface DamageApplicationData {
   armorRank?: string; // Target's armor rank (optional)
   hitCount?: number; // Number of hits that contributed to this damage (for per-hit degradation)
   hitDamages?: number[]; // Per-hit damage amounts for cumulative combo damage (single-type path only - see hitDamages/damageComponents note in applyDamageToActor)
+  /** Treat the target as unarmored for this application: armor neither soaks nor degrades. */
+  bypassArmor?: boolean;
+  /** Skip resistance powers (flat reduction + resistance roll) for this application. */
+  bypassResistance?: boolean;
   targetArmorOnly?: boolean; // Attack is aimed at armor specifically: ignores armor piercing and always wears armor down; overflow beyond armor's capacity still spills to health
 }
 
@@ -228,63 +351,18 @@ export async function applyDamageToActor(
         ];
 
   // Find correct form ID using same fallback logic as prepareDerivedData
-  let currentFormId = system.currentFormId;
-  if (!currentFormId && system.forms?.length > 0) {
-    const primaryForm = system.forms.find((f: any) => f.isPrimary);
-    currentFormId = primaryForm ? primaryForm.id : system.forms[0].id;
-  }
-  if (!currentFormId) {
-    currentFormId = "default";
-  }
+  const currentFormId = resolveCurrentFormId(system);
 
   // Get current health from healthByForm
   const healthByForm = system.healthByForm || {};
   const currentHealth =
     healthByForm[currentFormId] ?? system.resources.health.value ?? 0;
 
-  // Find armor sources (use Item documents for equipped armor)
-  const bodyArmorPower = (system.powers || []).find(
-    (p: any) =>
-      p.name.toLowerCase().replace(/[\s_-]+/g, "") === "bodyarmor" &&
-      (!p.formIds?.length || p.formIds.includes(currentFormId))
-  );
-
-  // Find equipped armor items from actor.items collection that apply to the active form
-  const equippedArmorItems = actor.items.filter(
-    (item): item is ArmorItem =>
-      isArmorItem(item) &&
-      item.system.equipped &&
-      (!item.system.formIds?.length ||
-        item.system.formIds.includes(currentFormId))
-  );
-
-  // Group armor into layers, outermost first. Pieces sharing a layer add
-  // together; Body Armor is the innermost layer. Damage passes outer to inner.
-  type ArmorPiece = { source: SoakSource; item?: ArmorItem };
-  const layerMap = new Map<number, ArmorPiece[]>();
-  for (const item of equippedArmorItems) {
-    const layerNo = item.system.layer ?? 1;
-    const pieces = layerMap.get(layerNo) ?? [];
-    pieces.push({ source: item.system as any, item });
-    layerMap.set(layerNo, pieces);
-  }
-  // Armor-granting powers join the layers at their own layer number
-  for (const power of system.powers || []) {
-    if (
-      !isArmorPowerActive(power) ||
-      (power.formIds?.length && !power.formIds.includes(currentFormId))
-    ) {
-      continue;
-    }
-    const layerNo = power.armorLayer ?? 1;
-    const pieces = layerMap.get(layerNo) ?? [];
-    pieces.push({ source: power });
-    layerMap.set(layerNo, pieces);
-  }
-  const layers: ArmorPiece[][] = [...layerMap.keys()]
-    .sort((a, b) => a - b)
-    .map(k => layerMap.get(k)!);
-  if (bodyArmorPower) layers.push([{ source: bodyArmorPower }]);
+  // Armor layers, outermost first. bypassArmor treats the target as
+  // unarmored: nothing soaks and nothing degrades.
+  const layers: ArmorPiece[][] = data.bypassArmor
+    ? []
+    : collectArmorLayers(actor, system, currentFormId);
   const layerSoak = (layer: ArmorPiece[], type: string) =>
     layer.reduce((sum, piece) => sum + getArmorSoak(piece.source, type), 0);
 
@@ -415,7 +493,7 @@ export async function applyDamageToActor(
       // "none" mode: No degradation, armor soaks but keeps full value
 
       // Check resistance for overflow damage (roll-based system), per type
-      if (overflow > 0 && type && type !== "none") {
+      if (overflow > 0 && type && type !== "none" && !data.bypassResistance) {
         resistanceRollResult = await rollResistance(
           actor,
           type,
@@ -431,7 +509,7 @@ export async function applyDamageToActor(
       // No armor - check resistance for all damage (roll-based system)
       let actualDamage = damage;
 
-      if (type && type !== "none") {
+      if (type && type !== "none" && !data.bypassResistance) {
         resistanceRollResult = await rollResistance(
           actor,
           type,

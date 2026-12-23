@@ -95,6 +95,7 @@ import { tickPowerAuraRegions } from "./module/utils/power-aura";
 import { applyRecurringPowerHealing } from "./module/utils/power-healing";
 import { tickWeaponAreaEffectRegions } from "./module/utils/area-of-effect";
 import { registerRemoteAreaHooks } from "./module/utils/remote-area";
+import { faseripApi, startApi } from "./module/api";
 
 // ─── Movement Settings Menu ─────────────────────────────────────────────────────
 
@@ -1000,6 +1001,9 @@ if (import.meta.env.DEV) {
 // activation flags and the foundry.canvas.containers namespace are both
 // already available this early.
 Hooks.once("init", () => {
+  // Expose the integration API immediately so other modules can discover it
+  // (game.faserip.api.isReady() is false until the system's ready work is done).
+  game.faserip = { ...(game.faserip ?? {}), api: faseripApi };
   initLocknKeyDoorOverlay();
   registerRemoteAreaHooks();
   registerStatusHooks();
@@ -1608,6 +1612,8 @@ Hooks.once("ready", async () => {
 
   // Set up game.faserip namespace for console access
   game.faserip = {
+    ...(game.faserip ?? {}),
+    api: faseripApi,
     forceMigrateItems,
     forceMigratePowerArrayFields,
     blendIn: {
@@ -1620,6 +1626,9 @@ Hooks.once("ready", async () => {
       setGraphName: setDoorHackGraphName
     }
   };
+
+  // The system is fully up (socket, migrations, namespace): open the integration API
+  startApi();
 });
 
 /**

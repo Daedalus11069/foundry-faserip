@@ -2,6 +2,35 @@
 
 All notable changes to the FASERIP system will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+#### Integration API (`game.faserip.api`, v1.0.0)
+
+- Versioned, asynchronous, non-throwing API for other modules - see [API.md](API.md)
+  - Combat: `rollFEAT`, `rollPower`, `rollAttack`, `applyDamage`, `applyHealing`,
+    `modifyArmor`, `getResources`, `getDefenses`, `getActorState`
+  - Effects and abilities: `getPowers`, `getTalents`, `executePower`, `applyStatus`,
+    `removeStatus`, `getStatuses`, `applyRankModifier`, `removeRankModifier`,
+    `getEffectiveRank`, `getActionCounters`, `setActionCounters`
+  - Hooks: `faserip.ready`, `preDamage`, `damageApplied`, `healingApplied`,
+    `armorChanged`, `featResolved`, `powerResolved`, `statusApplied`,
+    `statusRemoved`, `formChanged`, `resourcesUpdated`
+  - Ownership/GM authorization with GM relay, duplicate-request protection
+    (`requestId`), structured errors
+- Native damage now fires `faserip.preDamage` / `faserip.damageApplied` /
+  `faserip.armorChanged` for every attack, not only API calls
+- `npm run test:api` checks the armor/damage arithmetic and duplicate protection
+
+### Changed
+
+- `applyDamageToActor` gained `bypassArmor` and `bypassResistance`; armor-layer
+  collection moved into the exported `collectArmorLayers` (no behavior change)
+- The combat damage socket handler delegates to the exported
+  `applyDamageToResolvedActor`, and now resolves unlinked tokens that are not on
+  the viewed scene
+
 ## [1.3.0-1.4.0]
 
 ### Added

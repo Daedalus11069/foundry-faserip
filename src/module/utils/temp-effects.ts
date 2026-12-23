@@ -123,6 +123,12 @@ export interface ApplyTemporaryModifierOptions {
   sourceRegionBehaviorUuid?: string | null;
   /** kind: "status" only - the Foundry CONFIG.statusEffects id to apply (e.g. "sleep"). */
   statusId?: string;
+  /**
+   * Extra keys merged into flags.faserip. Used by the integration API to tag
+   * an effect with its own source identifier (flags.faserip.api) so
+   * overlapping effects from different sources can be managed independently.
+   */
+  extraFlags?: Record<string, unknown>;
 }
 
 /**
@@ -214,7 +220,7 @@ export async function applyTemporaryModifier(
       statuses: options.kind === "status" && options.statusId ? [options.statusId] : [],
       changes: [],
       flags: {
-        faserip: flags
+        faserip: { ...flags, ...(options.extraFlags ?? {}) }
       }
     }
   ]);

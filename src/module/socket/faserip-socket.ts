@@ -10,7 +10,12 @@ import { VueDialog } from "../applications/vue-dialog";
 import { formatRankDisplay, RollResult } from "../enums";
 import type { BaseActorSystemData } from "../types/actor-system";
 import {
+  snapshotResources
+} from "../api/state";
+import { callPreHook, emitApiHook, attachApiSocket } from "../api/hooks";
+import {
   applyDamageToActor,
+  type DamageApplicationResult,
   isActorDead,
   isActorUnconscious,
   isPhysicalDefenseAttribute,
@@ -225,6 +230,8 @@ export function initializeSocket(): void {
 
   // @ts-expect-error - socketlib is a Foundry module
   socket = window.socketlib.registerSystem("faserip");
+  // Integration API: GM relay for mutations + cross-client hook broadcast
+  attachApiSocket(socket);
 
   // Register handler functions that can be called remotely
   socket.register("promptDefense", handleDefensePrompt);
@@ -1746,7 +1753,7 @@ function handleCancelCounterAttackPrompt(data: {
 /**
  * Data structure for damage application
  */
-interface ApplyDamageData {
+export interface ApplyDamageData {
   targetActorId: string;
   targetTokenId?: string;
   damage: number;
@@ -1759,8 +1766,34 @@ interface ApplyDamageData {
   hitCount?: number; // Number of hits for per-hit armor degradation
   hitDamages?: number[]; // Per-hit damage amounts (armor soaks each hit separately)
   targetArmorOnly?: boolean; // Attack is aimed at armor: ignores armor piercing, no overflow to health
+  bypassArmor?: boolean; // Treat the target as unarmored (direct Health damage)
+  bypassResistance?: boolean; // Skip resistance powers
+  exactActor?: boolean; // The passed actor is authoritative: update exactly it (its token delta if synthetic), never a placed token of the same base actor
+  silent?: boolean; // Suppress the resistance/life-link chat cards (integration API callers present their own)
+  /** Integration-API context echoed into the faserip.preDamage / faserip.damageApplied hooks. */
+  meta?: {
+    requestId?: string | null;
+    origin?: string | null;
+    sourceUuid?: string | null;
+    route?: string | null;
+  };
   armorUpdates?: any[]; // Legacy: Deprecated - armor is now Item documents
   powerUpdates?: any[];
+}
+
+/** Full outcome of {@link applyDamageToResolvedActor}. */
+export interface ApplyDamageOutcome {
+  armorDamage: number;
+  healthDamage: number;
+  newArmorValue: number;
+  newHealthValue: number;
+  piercingResult?: ArmorPiercingResult;
+  /** Raw per-type breakdown from the native damage pipeline. */
+  detail?: DamageApplicationResult;
+  /** Health damage redirected to a life-link partner instead. */
+  lifeLinkRedirected?: number;
+  /** True when a faserip.preDamage handler cancelled the damage. */
+  cancelled?: boolean;
 }
 
 /**
@@ -2029,6 +2062,77 @@ async function handleApplyDamage(data: ApplyDamageData): Promise<{
     return null;
   }
 
+  const outcome = await applyDamageToResolvedActor(targetActor, data);
+  if (!outcome || outcome.cancelled) return null;
+  return {
+    armorDamage: outcome.armorDamage,
+    healthDamage: outcome.healthDamage,
+    newArmorValue: outcome.newArmorValue,
+    newHealthValue: outcome.newHealthValue,
+    piercingResult: outcome.piercingResult
+  };
+}
+
+/**
+ * Apply damage to an already-resolved, already-authorized actor: armor soak
+ * and degradation, resistance, life-link, health write, token-bar refresh.
+ * The single authoritative damage path - the combat socket handler and the
+ * integration API (api/combat.ts) both go through here. Callers are
+ * responsible for permission checks; the write needs GM/owner rights.
+ *
+ * Fires `faserip.preDamage` (cancellable) before and `faserip.damageApplied`
+ * after the authoritative update has completed.
+ */
+export async function applyDamageToResolvedActor(
+  targetActor: FaseripActor,
+  data: ApplyDamageData
+): Promise<ApplyDamageOutcome | null> {
+  const before = snapshotResources(targetActor);
+  const damageAmount =
+    data.damageComponents && data.damageComponents.length > 0
+      ? data.damageComponents.reduce((sum, c) => sum + c.amount, 0)
+      : data.damage;
+
+  // Let integrations veto or adjust the damage before anything is written
+  const preDamage = {
+    requestId: data.meta?.requestId ?? null,
+    origin: data.meta?.origin ?? null,
+    sourceUuid: data.meta?.sourceUuid ?? null,
+    targetUuid: targetActor.uuid,
+    route: data.meta?.route ?? "health-and-armor",
+    amount: damageAmount,
+    damageType: data.damageType ?? "physical",
+    damageComponents: data.damageComponents ?? null,
+    bypassArmor: !!data.bypassArmor,
+    bypassResistance: !!data.bypassResistance,
+    armorPiercing: data.armorPiercing ?? null,
+    before
+  };
+  if (!callPreHook("faserip.preDamage", preDamage)) {
+    return {
+      armorDamage: 0,
+      healthDamage: 0,
+      newArmorValue: before.armor,
+      newHealthValue: before.health,
+      cancelled: true
+    };
+  }
+  if (
+    Number.isFinite(preDamage.amount) &&
+    preDamage.amount !== damageAmount &&
+    !(data.damageComponents && data.damageComponents.length > 1)
+  ) {
+    const adjusted = Math.max(0, Math.floor(preDamage.amount));
+    if (data.damageComponents?.length === 1) {
+      data = {
+        ...data,
+        damageComponents: [{ ...data.damageComponents[0], amount: adjusted }]
+      };
+    } else {
+      data = { ...data, damage: adjusted };
+    }
+  }
+
   // Get degrading armor setting
   const degradingMode =
     (game.settings.get("faserip", "degradingArmor") as string) ?? "none";
@@ -2051,7 +2155,9 @@ async function handleApplyDamage(data: ApplyDamageData): Promise<{
     armorRank: data.armorRank,
     hitCount: data.hitCount,
     hitDamages: data.hitDamages,
-    targetArmorOnly: data.targetArmorOnly
+    targetArmorOnly: data.targetArmorOnly,
+    bypassArmor: data.bypassArmor,
+    bypassResistance: data.bypassResistance
   });
 
   // The flattened armorDamage/newArmorValue are only filled in for a
@@ -2071,6 +2177,7 @@ async function handleApplyDamage(data: ApplyDamageData): Promise<{
   // the redirected share is applied to the linked actor as-is, not re-run
   // through their own armor/resistance. Single hop only: the linked actor's
   // own life-link (if any) is not itself checked, to avoid infinite chains.
+  let lifeLinkRedirected = 0;
   if (result.healthDamage > 0) {
     const redirect = getActiveLifeLinkRedirect(targetActor);
     if (redirect && redirect.redirectActor.id !== targetActor.id) {
@@ -2090,20 +2197,25 @@ async function handleApplyDamage(data: ApplyDamageData): Promise<{
         system.healthByForm[redirectFormId] = result.newHealthValue;
 
         await requestLifeLinkRedirect(redirect.redirectActor, redirectedAmount);
+        lifeLinkRedirected = redirectedAmount;
 
-        await ChatMessage.create({
-          content: `<div class="fsr-chat-card">
+        if (!data.silent) {
+          await ChatMessage.create({
+            content: `<div class="fsr-chat-card">
             <h3>Life-Link</h3>
             <p><strong>${redirect.redirectActor.name}</strong> is bonded to <strong>${targetActor.name}</strong> and takes <strong>${redirectedAmount}</strong> of the health damage instead.</p>
           </div>`,
-          speaker: ChatMessage.getSpeaker({ actor: targetActor })
-        });
+            speaker: ChatMessage.getSpeaker({ actor: targetActor })
+          });
+        }
       }
     }
   }
 
   // Show resistance chat messages if applicable
-  if (result.resistanceRollResult) {
+  if (data.silent) {
+    // Integration callers present their own results
+  } else if (result.resistanceRollResult) {
     const rr = result.resistanceRollResult;
 
     if (rr.completelyBlocked) {
@@ -2227,14 +2339,20 @@ async function handleApplyDamage(data: ApplyDamageData): Promise<{
   try {
     // CRITICAL: Get the specific token if token ID provided (for unlinked multi-target attacks)
     // Otherwise fall back to first active token
-    const targetToken = data.targetTokenId
-      ? canvas?.tokens?.placeables.find(
-          (t: Token) => t.id === data.targetTokenId
-        )?.document
-      : targetActor.getActiveTokens()[0]?.document || null;
+    const targetToken = data.exactActor
+      ? null
+      : data.targetTokenId
+        ? canvas?.tokens?.placeables.find(
+            (t: Token) => t.id === data.targetTokenId
+          )?.document
+        : targetActor.getActiveTokens()[0]?.document || null;
+    // A synthetic (unlinked-token) actor resolved by UUID may belong to a token
+    // that isn't on the viewed scene, so no placeable will be found for it.
+    const resolvedTargetToken =
+      targetToken ?? (targetActor.isToken ? (targetActor.token as any) : null);
 
     // Update the token document if it exists and is unlinked, otherwise update the actor
-    if (targetToken && !targetToken.actorLink) {
+    if (resolvedTargetToken && !resolvedTargetToken.actorLink) {
       // Unlinked token: call update() on the SYNTHETIC ACTOR (not the token document).
       // In Foundry v13, the synthetic actor's update() routes to the token's ActorDelta
       // internally AND fires updateActor hooks, which triggers the complete bar refresh
@@ -2243,17 +2361,15 @@ async function handleApplyDamage(data: ApplyDamageData): Promise<{
         updates["system.currentFormId"] = currentFormId;
       }
 
-      await targetToken.actor!.update(updates);
+      await resolvedTargetToken.actor!.update(updates);
 
       // After the actor update, refresh bar caches and redraw
-      const updatedActor = targetToken.actor;
-      if (updatedActor && targetToken.object) {
-        const actorSystem =
-          // @ts-expect-error - drawBars not in Foundry type declarations for Token
-          updatedActor.system as BaseActorSystemData;
+      const updatedActor = resolvedTargetToken.actor;
+      if (updatedActor && resolvedTargetToken.object) {
+        const actorSystem = updatedActor.system as BaseActorSystemData;
         const healthResource = actorSystem.resources?.health;
         const armorResource = actorSystem.resources?.armor;
-        const tokenDoc = targetToken as unknown as {
+        const tokenDoc = resolvedTargetToken as unknown as {
           bar1: { value: number; max: number };
           bar2: { value: number; max: number };
         };
@@ -2265,7 +2381,7 @@ async function handleApplyDamage(data: ApplyDamageData): Promise<{
           tokenDoc.bar2.value = armorResource.value;
           tokenDoc.bar2.max = armorResource.max;
         }
-        targetToken.object.drawBars();
+        resolvedTargetToken.object.drawBars();
       }
 
       if (updatedActor?.sheet?.rendered) {
@@ -2286,13 +2402,43 @@ async function handleApplyDamage(data: ApplyDamageData): Promise<{
     return null;
   }
 
-  const returnResult = {
+  const after = snapshotResources(targetActor);
+  const returnResult: ApplyDamageOutcome = {
     armorDamage,
     healthDamage: result.healthDamage,
     newArmorValue,
     newHealthValue: result.newHealthValue,
-    piercingResult: result.piercingResult
+    piercingResult: result.piercingResult,
+    detail: result,
+    lifeLinkRedirected
   };
+
+  // The authoritative update has completed - tell every client
+  emitApiHook("faserip.damageApplied", {
+    requestId: data.meta?.requestId ?? null,
+    origin: data.meta?.origin ?? null,
+    sourceUuid: data.meta?.sourceUuid ?? null,
+    targetUuid: targetActor.uuid,
+    route: data.meta?.route ?? "health-and-armor",
+    damageType: data.damageType ?? "physical",
+    requestedDamage: damageAmount,
+    healthDamage: Math.max(0, before.health - after.health),
+    armorDamage: Math.max(0, before.armor - after.armor),
+    lifeLinkRedirected,
+    before,
+    after
+  });
+  if (before.armor !== after.armor) {
+    emitApiHook("faserip.armorChanged", {
+      requestId: data.meta?.requestId ?? null,
+      origin: data.meta?.origin ?? null,
+      sourceUuid: data.meta?.sourceUuid ?? null,
+      targetUuid: targetActor.uuid,
+      cause: "damage",
+      before: before.armor,
+      after: after.armor
+    });
+  }
 
   return returnResult;
 }

@@ -11,6 +11,7 @@
     "preview": "vite preview",
     "preview-remote": "npm run unlink-dev && npm run link-dev-dist && vite preview --port 30001",
     "typecheck": "vue-tsc --noEmit",
+    "test:api": "rolldown tests/api/core.test.ts --file .test-build/api-core.mjs --format esm --platform node && node .test-build/api-core.mjs",
     "postinstall": "patch-package",
     "link-dev": "./linkDevEnv.bat",
     "link-dev-dist": "./linkDevEnvDist.bat",
