@@ -1,13 +1,18 @@
 <script setup lang="ts">
 import { ref, computed, watch } from "vue";
 import type { VueDialog } from "../vue-dialog";
+import { Rank, applyChartShift, formatRankDisplay } from "../../enums";
 import {
-  Rank,
-  RANK_VALUES,
-  RANK_ORDER,
-  applyChartShift,
-  formatRankDisplay
-} from "../../enums";
+  attackKarmaCost,
+  attackPenalty,
+  comboExhausts,
+  damageRankShiftCost,
+  effectiveAttackRank,
+  maxComboCount as maxLegalComboCount,
+  preRollKarmaCost,
+  postRollKarmaCost,
+  usesKarma
+} from "../../combat/combo-rules";
 import type { TemporaryModifierSnapshot } from "../../utils/temp-effects";
 import type { ArmorTargetingAccess } from "../../utils/armor-targeting";
 
@@ -119,34 +124,22 @@ const attackKarmaSettings = ref<AttackKarma[]>([
   { columnShifts: 0, resultShift: 0, damageRankShift: 0, damageBonus: 0 }
 ]);
 
-// Calculate maximum allowed combo count (cannot go below Feeble)
-const maxComboCount = computed(() => {
-  const baseRankIndex = RANK_ORDER.indexOf(props.attackRank);
-  if (baseRankIndex === -1) return 1;
-
-  // Calculate effective rank with all non-combo modifiers
-  const bonuses = (props.talentCS || 0) + effectiveManualShift.value;
-  const effectiveRankIndex = Math.max(
-    0,
-    Math.min(RANK_ORDER.length - 1, baseRankIndex + bonuses)
-  );
-
-  // Feeble is index 1. With prior actions, first combo hit penalty is
-  // (actionsBeforeThisCombo + 1), so max attacks = effectiveRankIndex - 1 - actionsBeforeThisCombo
-  const actionOffset = props.actionsBeforeThisCombo ?? 0;
-  return Math.max(1, effectiveRankIndex - 1 - actionOffset);
-});
+// Calculate maximum allowed combo count (cannot go below Feeble). The rule
+// itself lives in combat/combo-rules.ts, shared with the integration API.
+const comboModifiers = computed(() => ({
+  talentCS: props.talentCS || 0,
+  manualShift: effectiveManualShift.value,
+  actionsBefore: props.actionsBeforeThisCombo ?? 0
+}));
+const maxComboCount = computed(() =>
+  maxLegalComboCount(props.attackRank, comboModifiers.value)
+);
 
 // Check if any attacks reach exhaustion threshold (Poor or below).
 // Applies to single attacks too — prior-action penalties can push rank to Poor.
-const hasExhaustionWarning = computed(() => {
-  for (let i = 0; i < comboCount.value; i++) {
-    const rank = getEffectiveRank(i, 0);
-    const rankIndex = RANK_ORDER.indexOf(rank);
-    if (rankIndex <= 2) return true; // Poor or below means exhausted
-  }
-  return false;
-});
+const hasExhaustionWarning = computed(() =>
+  comboExhausts(props.attackRank, comboCount.value, comboModifiers.value)
+);
 
 // Watch combo count and adjust karma settings array
 watch(comboCount, (newCount, oldCount) => {
@@ -182,16 +175,9 @@ watch(effectiveManualShift, () => {
 });
 
 // Check if first attack is using karma
-const firstAttackUsesKarma = computed(() => {
-  const firstAttack = attackKarmaSettings.value[0];
-  return (
-    firstAttack &&
-    (firstAttack.columnShifts > 0 ||
-      firstAttack.resultShift > 0 ||
-      firstAttack.damageRankShift > 0 ||
-      firstAttack.damageBonus > 0)
-  );
-});
+const firstAttackUsesKarma = computed(() =>
+  usesKarma(attackKarmaSettings.value[0])
+);
 
 // Watch first attack karma usage and clear subsequent attacks if it becomes 0
 watch(firstAttackUsesKarma, usesKarma => {
@@ -206,43 +192,19 @@ watch(firstAttackUsesKarma, usesKarma => {
   }
 });
 
-const totalKarmaCost = computed(() => {
-  let total = 0;
-
-  attackKarmaSettings.value.forEach((attack, index) => {
-    // Pre-roll cost (column shifts)
-    if (attack.columnShifts > 0) {
-      const comboPenalty = getAttackPenalty(index);
-      // Combine penalty + talent shifts to avoid hitting intermediate floors
-      const effectiveRank = applyChartShift(
+const totalKarmaCost = computed(() =>
+  attackKarmaSettings.value.reduce(
+    (total, attack, index) =>
+      total +
+      attackKarmaCost(
         props.attackRank,
-        comboPenalty + (props.talentCS || 0)
-      );
-      const shiftedRank = applyChartShift(effectiveRank, attack.columnShifts);
-      const shiftedValue = RANK_VALUES[shiftedRank] || 6;
-      const effectiveValue = RANK_VALUES[effectiveRank] || 6;
-      const scoreDiff = Math.abs(shiftedValue - effectiveValue);
-      total += Math.max(10, scoreDiff);
-    }
-
-    // Post-roll cost (result shift)
-    if (attack.resultShift > 0) {
-      total += Math.max(10, attack.resultShift);
-    }
-
-    // Damage rank shift cost (same ratio as pre-roll CS)
-    if (attack.damageRankShift > 0) {
-      total += getDamageRankShiftCost(index, attack.damageRankShift);
-    }
-
-    // Damage bonus cost (1:1 ratio, minimum 10)
-    if (attack.damageBonus > 0) {
-      total += Math.max(10, attack.damageBonus);
-    }
-  });
-
-  return total;
-});
+        getAttackPenalty(index),
+        props.talentCS || 0,
+        attack
+      ),
+    0
+  )
+);
 
 const canAfford = computed(() => totalKarmaCost.value <= props.availableKarma);
 
@@ -279,70 +241,47 @@ const rankIsModified = computed(() => {
 // of whether a formal Foundry combat encounter is running, since firing off
 // multiple attacks in one action is what causes the penalty, not the tracker.
 function getAttackPenalty(attackIndex: number): number {
-  const actionsBefore = props.actionsBeforeThisCombo ?? 0;
-  if (comboCount.value === 1) {
-    // Single attack: free on first action of turn, else -(actionsBefore + 1)
-    return actionsBefore === 0 ? 0 : -(actionsBefore + 1);
-  }
-  // Combo hit (attackIndex is 0-based, so hit P = attackIndex + 1):
-  // always -(actionsBefore + P)
-  return -(actionsBefore + (attackIndex + 1));
+  return attackPenalty(
+    props.actionsBeforeThisCombo ?? 0,
+    comboCount.value,
+    attackIndex
+  );
 }
 
 function getEffectiveRank(attackIndex: number, columnShifts: number = 0): Rank {
-  const comboPenalty = getAttackPenalty(attackIndex);
-  // Combine ALL shifts into one operation to avoid hitting intermediate floors
-  const totalShifts =
-    comboPenalty +
-    columnShifts +
-    (props.talentCS || 0) +
-    effectiveManualShift.value;
-  return applyChartShift(props.attackRank, totalShifts);
+  return effectiveAttackRank(props.attackRank, {
+    penalty: getAttackPenalty(attackIndex),
+    columnShifts,
+    talentCS: props.talentCS || 0,
+    manualShift: effectiveManualShift.value
+  });
 }
 
 function getPreRollCost(attackIndex: number, columnShifts: number): number {
   const totalShifts = columnShifts + (props.talentCS || 0);
   if (totalShifts === 0) return 0;
-
-  const comboPenalty = getAttackPenalty(attackIndex);
-  // Combine penalty + talent shifts into one operation to avoid hitting intermediate floors
-  const effectiveRank = applyChartShift(
+  return preRollKarmaCost(
     props.attackRank,
-    comboPenalty + (props.talentCS || 0)
+    getAttackPenalty(attackIndex),
+    props.talentCS || 0,
+    columnShifts
   );
-  const shiftedRank = applyChartShift(effectiveRank, columnShifts);
-
-  const effectiveValue = RANK_VALUES[effectiveRank] || 6;
-  const shiftedValue = RANK_VALUES[shiftedRank] || 6;
-  const scoreDiff = Math.abs(shiftedValue - effectiveValue);
-
-  return Math.max(10, scoreDiff);
 }
 
 function getPostRollCost(resultShift: number): number {
-  if (resultShift === 0) return 0;
-  return Math.max(10, resultShift);
+  return postRollKarmaCost(resultShift);
 }
 
 function getDamageRankShiftCost(
   attackIndex: number,
   damageRankShift: number
 ): number {
-  if (damageRankShift === 0) return 0;
-
-  // Use same calculation as pre-roll CS (based on score difference)
-  const comboPenalty = getAttackPenalty(attackIndex);
-  const effectiveRank = applyChartShift(
+  return damageRankShiftCost(
     props.attackRank,
-    comboPenalty + (props.talentCS || 0)
+    getAttackPenalty(attackIndex),
+    props.talentCS || 0,
+    damageRankShift
   );
-  const shiftedRank = applyChartShift(effectiveRank, damageRankShift);
-
-  const effectiveValue = RANK_VALUES[effectiveRank] || 6;
-  const shiftedValue = RANK_VALUES[shiftedRank] || 6;
-  const scoreDiff = Math.abs(shiftedValue - effectiveValue);
-
-  return Math.max(10, scoreDiff);
 }
 
 function handleSubmit() {

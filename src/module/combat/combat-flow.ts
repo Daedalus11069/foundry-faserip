@@ -925,6 +925,29 @@ export interface ComboSequenceOptions {
     actionIndex: number,
     armIndex: number
   ) => { attack: ComboHitAttack; label?: string };
+  /**
+   * Polled before each attack. Returning true stops the combo cleanly: attacks
+   * already rolled still apply their damage, the rest are not rolled.
+   */
+  shouldCancel?: () => boolean;
+  /** Called once per attack that was rolled, cancelled or botched, in order. */
+  onAttack?: (record: ComboAttackRecord) => void;
+}
+
+/** What happened on one attack of a combo (for callers that report per-attack results). */
+export interface ComboAttackRecord {
+  /** 1-based combo action this attack belongs to. */
+  comboIndex: number;
+  /** 0-based arm within the action (always 0 unless armCount > 1). */
+  armIndex: number;
+  label?: string;
+  /** Roll total used for botch detection; null when the attack did not resolve. */
+  rollTotal: number | null;
+  botched: boolean;
+  /** The attack was cancelled (dialog/manual roll cancelled) before it resolved. */
+  cancelled: boolean;
+  /** Damage this attack contributed, per defender, before cumulative application. */
+  hits: PendingDamage[];
 }
 
 export interface ComboSequenceResult {
@@ -932,6 +955,12 @@ export interface ComboSequenceResult {
   actionsCompleted: number;
   botched: boolean;
   cancelled: boolean;
+  /** Stopped because `shouldCancel` returned true (implies `cancelled`). */
+  stoppedByRequest: boolean;
+  /** One record per attack that was attempted, in order. */
+  attacks: ComboAttackRecord[];
+  /** Everything that was handed to applyPendingDamages, unmerged. */
+  pendingDamages: PendingDamage[];
 }
 
 const comboDelay = (ms = 500) =>
@@ -952,7 +981,10 @@ export async function executeComboSequence(
   const outcome: ComboSequenceResult = {
     actionsCompleted: 0,
     botched: false,
-    cancelled: false
+    cancelled: false,
+    stoppedByRequest: false,
+    attacks: [],
+    pendingDamages: allPendingDamages
   };
   let botchCount = 0;
 
@@ -971,6 +1003,15 @@ export async function executeComboSequence(
       let rolledAny = false;
 
       for (let j = 0; j < armCount; j++) {
+        if (opts.shouldCancel?.()) {
+          outcome.cancelled = true;
+          outcome.stoppedByRequest = true;
+          await postMessage(
+            "background: #6b7280; color: #e5e7eb;",
+            `<strong>Combo Cancelled</strong><p style="margin: 0.25rem 0 0 0; font-size: 0.9rem;">${attacker.name}'s combo was cancelled before attack ${i + 1} of ${comboCount}. Remaining attacks cancelled.</p>`
+          );
+          break;
+        }
         const { attack, label } = buildAttack(i, j);
         const where =
           armCount > 1
@@ -987,7 +1028,19 @@ export async function executeComboSequence(
           comboBotchCount: botchCount
         });
 
+        const record: ComboAttackRecord = {
+          comboIndex: i + 1,
+          armIndex: j,
+          label,
+          rollTotal: result?.attackRollTotal ?? null,
+          botched: false,
+          cancelled: result === null || result.attackRollTotal === null,
+          hits: result?.pendingDamages ?? []
+        };
+        outcome.attacks.push(record);
+
         if (result === null || result.attackRollTotal === null) {
+          opts.onAttack?.(record);
           outcome.cancelled = true;
           await postMessage(
             "background: #6b7280; color: #e5e7eb;",
@@ -1000,6 +1053,8 @@ export async function executeComboSequence(
         botchCount = result.comboBotchCount;
 
         if (result.attackRollTotal <= 5) {
+          record.botched = true;
+          opts.onAttack?.(record);
           outcome.botched = true;
           await postMessage(
             "background: #991b1b; color: #fca5a5;",
@@ -1011,6 +1066,7 @@ export async function executeComboSequence(
         if (result.pendingDamages?.length) {
           allPendingDamages.push(...result.pendingDamages);
         }
+        opts.onAttack?.(record);
 
         if (j < armCount - 1) await comboDelay();
       }
@@ -2743,24 +2799,15 @@ async function executeCombatAttackInner(
 }
 
 /**
- * Apply accumulated pending damages from a combo attack
- * Call this after all combo attacks are complete to apply cumulative damage to armor
- * @param attacker - The attacking actor
- * @param pendingDamages - Array of pending damages accumulated during combo
+ * Merge deferred entries for the same target so combo damage is applied once.
+ * This prevents duplicate "cumulative" chat cards when each combo strike
+ * contributes its own pending entry (e.g. multi-arm sets targeting the same token).
+ * Only key on target identity — differences in armorPiercing/armorRank between
+ * arm weapons should not split the card into multiple entries.
  */
-export async function applyPendingDamages(
-  attacker: FaseripActor,
+export function mergePendingDamages(
   pendingDamages: PendingDamage[]
-): Promise<void> {
-  if (!pendingDamages || pendingDamages.length === 0) {
-    return;
-  }
-
-  // Merge deferred entries for the same target so combo damage is applied once.
-  // This prevents duplicate "cumulative" chat cards when each combo strike
-  // contributes its own pending entry (e.g. multi-arm sets targeting the same token).
-  // Only key on target identity — differences in armorPiercing/armorRank between
-  // arm weapons should not split the card into multiple entries.
+): PendingDamage[] {
   const mergedByTarget = new Map<string, PendingDamage>();
   for (const pending of pendingDamages) {
     const key = [pending.targetActorId, pending.targetTokenId || ""].join("::");
@@ -2777,8 +2824,24 @@ export async function applyPendingDamages(
     existing.totalDamage += pending.totalDamage;
     existing.hits.push(...pending.hits);
   }
+  return Array.from(mergedByTarget.values());
+}
 
-  const mergedPendingDamages = Array.from(mergedByTarget.values());
+/**
+ * Apply accumulated pending damages from a combo attack
+ * Call this after all combo attacks are complete to apply cumulative damage to armor
+ * @param attacker - The attacking actor
+ * @param pendingDamages - Array of pending damages accumulated during combo
+ */
+export async function applyPendingDamages(
+  attacker: FaseripActor,
+  pendingDamages: PendingDamage[]
+): Promise<void> {
+  if (!pendingDamages || pendingDamages.length === 0) {
+    return;
+  }
+
+  const mergedPendingDamages = mergePendingDamages(pendingDamages);
 
   // Apply each target's accumulated damage
   for (const pending of mergedPendingDamages) {

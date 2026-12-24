@@ -4,7 +4,18 @@ All notable changes to the FASERIP system will be documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- API: relayed GM mutations now fail closed when socketlib cannot report the sender (no payload-supplied user id is trusted); GM, offline and unknown senders are refused over the relay.
+
 ### Added
+
+#### Integration API: native combos
+
+- `getAttackOptions`, `previewCombo`, `rollCombo`, `cancelCombo` and the `faserip.comboResolved` hook expose the sheet's combo workflow through the API
+- The combo rules (maximum length, per-attack penalty, exhaustion, karma prices) moved from `ActionOptionsDialog.vue` into `combat/combo-rules.ts`; the dialog and the API now share them
+- `executeComboSequence` additionally reports per-attack records and can be cancelled between attacks; `applyExhaustionStun` and `mergePendingDamages` are now shared helpers
+- Fixed: `rollAttack` / `executePower` accepted `targetArmorOnly` without the armor-targeting talent/setting and without its chart-shift penalty
 
 #### Integration API (`game.faserip.api`, v1.0.0)
 

@@ -5,7 +5,7 @@
 
 |                    |                                                                                        |
 | ------------------ | -------------------------------------------------------------------------------------- |
-| **API version**    | `1.0.0` (semantic; independent of the system version)                                  |
+| **API version**    | `1.0.0` (independent of the system version; see [Versioning](#versioning-and-compatibility))      |
 | **First shipped**  | the first FASERIP build after 1.7.17                                                   |
 | **Foundry**        | v13 minimum, v14 verified (same as the system)                                         |
 | **Hard dependency**| none. **socketlib** is needed only for the GM relay and cross-client hooks (see below) |
@@ -200,13 +200,107 @@ has finished.
 | `powerId`/`powerName` | delegates to `executePower`                                                                  |
 | `attribute`           | unarmed/raw attack: `fighting` (default), `agility`, `strength`, `psyche`                    |
 | `damageRank`          | rank name; default Strength (melee) or Psyche. **Required** for a raw `agility` attack       |
-| `damageTypes`, `armorPiercing`, `targetArmorOnly`, `multiHit` | raw-attack overrides                                         |
+| `damageTypes`, `armorPiercing`, `multiHit` | raw-attack overrides                                                            |
+| `targetArmorOnly`     | needs the armor-targeting talent/setting (`ACTION_BLOCKED` otherwise); its chart-shift penalty is applied |
 | `talents`, `chartShift`, `karma`, `showChat`… | as for `rollFEAT`                                                            |
 | `countAction`         | add to the actor's `actionsThisTurn` like the sheet does (combat only). Default `true`       |
 
 Result: `{ attack: { label, attribute, attackType, damageRank, damageTypes, targetUuids, rollTotal, botched }, damage: [ { targetUuid, damageType, healthDamage, armorDamage, before, after } ] }`.
 `damage` is collected from the `faserip.damageApplied` events the attack produced.
 `rollTotal` is `null` when the attack was cancelled or fanned out over several targets.
+
+### Native combos — `getAttackOptions`, `previewCombo`, `rollCombo`, `cancelCombo`
+
+The sheet's combo workflow, through the API. **No combat arithmetic is
+re-implemented**: legality, penalties, exhaustion and karma prices come from
+`combat/combo-rules.ts` — the same functions the attack dialog now uses — and the
+attacks are rolled by the native `executeComboSequence` / `executeCombatAttack`, so
+each defender answers their own defense prompt, karma is charged as the sheet
+charges it, botches break the combo, and the damage of the hits that landed is
+accumulated per defender and applied once through the armor pipeline (cumulative
+combo chat card included). A combo runs on the attacker's client, like every roll.
+
+**`getAttackOptions({ actorUuid })`** — what can this actor attack with right now?
+Returns `weapons` (id, type, attribute, damage rank/types, armor piercing, equipped),
+damage `powers`, the `attributes` attack types (`agility` needs an explicit
+`damageRank`), `talents` (name, column shifts), `armorTargeting` access, current
+`karma` and `actionsBefore`. Every entry has `eligible` and, when not, `blocked: { code, message }`.
+
+**`previewCombo(request)`** — read-only. Takes the same fields as `rollCombo` and
+reports, without rolling or spending anything:
+
+| Result field    | Meaning                                                                                                           |
+| --------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `legal`, `issues` | whether this exact request would be accepted, and every reason it would not                                     |
+| `source`        | what is attacking: attribute, `baseRank`, damage rank/types, piercing, `multiHit`, talents and their column shifts |
+| `modifiers`     | talent column shifts, requested and effective chart shift, armor-targeting penalty, `actionsBefore` and where it came from |
+| `limits`        | `maxComboCount` (no attack may fall below Feeble) and the dialog's input limits                                    |
+| `requested`     | the declared combo, attack by attack: `penalty`, `appliedPenalty` (0 for `multiHit`), `rank`, `exhausts`, `karmaCost` |
+| `byComboCount`  | the same plan for **every** legal length, 1…`maxComboCount` — read the exhaustion threshold off this              |
+| `exhaustion`    | `firstExhaustingComboCount`: the shortest combo that reaches Poor or below (`null` if none does)                  |
+| `karma`, `mp`   | available, `plannedCost`, `affordable`; MP cost for a power                                                        |
+
+**`rollCombo(request)`**
+
+| Field                              | Notes                                                                                                   |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `actorUuid`, `targetUuids`         | attacker (caller must own) and defender tokens **on the active scene** (at least one)                    |
+| `weaponId` \| `powerId`/`powerName` \| `attribute` (+`damageRank`) | what to attack with — the same selection as `rollAttack`. Powers must be damage powers |
+| `comboCount`                       | attacks in the combo; default `1`. Over `maxComboCount` → `ILLEGAL_COMBO` (never silently clamped)       |
+| `attacks`                          | `[{ karma: { columnShifts, resultShift, damageRankShift, damageBonus } }]`, one per attack, in order. Limits are the dialog's (5 / 100 / 5 / 100). Later attacks may only carry karma if the first does |
+| `chartShift`                       | manual shift, ±10                                                                                       |
+| `damageRankBump`                   | weapon/attribute combos only (the sheet does not apply it to powers)                                    |
+| `targetArmorOnly`                  | needs the armor-targeting talent/setting; its chart-shift penalty is applied, as in the dialog           |
+| `talents`                          | extra talent names, adding their column shifts                                                          |
+| `actionsBefore`                    | attacks already taken this turn. Default: the actor's tracked count **inside a Foundry combat, 0 outside it**. Pass it when an external activation system owns the action count |
+| `countAction`                      | add the completed attacks to `actionsThisTurn` (default `true`; a no-op outside a Foundry combat, like the sheet) |
+| `requestId`                        | duplicate protection, and the handle for `cancelCombo`                                                  |
+
+A one-attack "combo" is rolled as the sheet rolls a single attack (single-attack
+penalty rule, damage applied immediately); two or more are a real combo with
+deferred, cumulative damage.
+
+Result (`success: true` even when the combo ended early — read `combo.status`):
+
+```js
+{
+  success, applied, cancelled, requestId, origin, actorUuid,
+  combo: {
+    source, requestedAttacks, maxComboCount, actionsBefore,
+    status,            // "completed" | "botched" | "cancelled" | "stopped"
+    partial,           // fewer attacks resolved than declared
+    actionsCompleted, botched, cancelled,
+    attacks: [{ attackIndex, status /* resolved|botched|cancelled|skipped */,
+                penalty, appliedPenalty, plannedRank, karma, rollTotal,
+                damage: [{ targetUuid, damage }] }],
+    exhaustion: { reached, triggered, stunApplied }
+  },
+  cumulativeDamage: [{ targetUuid, targetName, totalDamage, hits: [{ attackIndex, damage }] }],
+  damage: [ /* what the native pipeline did to each defender, as for rollAttack */ ],
+  karma: { before, after, spent, planned },
+  mp: { spent, remaining }
+}
+```
+
+`cumulativeDamage` is what was accumulated per defender *before* the armor
+pipeline ran; `damage` is the result of applying it. `rollTotal` is the karma-modified
+total used for botch detection (≤ 5 breaks the combo); the individual FEAT color is not
+available from the native attack flow.
+
+**`cancelCombo({ requestId })`** — stops a running combo before its next attack.
+Hits already rolled keep their damage and are applied; the rest are `skipped` and the
+status is `stopped`. It cannot recall an attack already waiting on a defender's
+prompt. It acts on the client that started the combo.
+
+**Exhaustion.** If the declared combo reaches Poor or below (`combo.exhaustion.reached`)
+and at least one attack was rolled, the attacker is stunned for the round — but, as in
+the sheet, **only inside a Foundry combat**. Outside one, `stunApplied` is `false`
+and `reached`/`triggered` are your cue to apply your own consequence.
+
+**Karma.** Pre-roll (column shifts) and post-roll (result shift) karma are charged by
+the roll itself; damage karma (`damageRankShift`, `damageBonus`) is charged up front,
+priced as in the dialog. The combo is refused with `INSUFFICIENT_RESOURCES` if the
+dialog's total price exceeds available karma. `karma.spent` is measured, not estimated.
 
 ### `applyDamage(request)`
 
@@ -411,6 +505,7 @@ the sheet is still reported through `resourcesUpdated`.
 | `faserip.healingApplied`    | `{ targetUuid, sourceUuid, route, requestedHealing, healed, before, after }`                                                                     |
 | `faserip.armorChanged`      | Any armor value change from damage, healing or `modifyArmor`. `{ targetUuid, cause: "damage"｜"healing"｜"modifyArmor", before, after, changes? }` (`before`/`after` are the total armor values) |
 | `faserip.featResolved`      | After any FEAT (`rollFEAT`, `rollPower`, `executePower`). `{ actorUuid, kind: "attribute"｜"power", feat, power? }` — `feat` as in `rollFEAT`.  |
+| `faserip.comboResolved`     | After `rollCombo`. The whole `rollCombo` result payload (`combo`, `cumulativeDamage`, `damage`, `karma`, `mp`)                                    |
 | `faserip.powerResolved`     | After `rollPower`, `executePower`, `rollAttack`. `{ actorUuid, power?, feat?, executed, targetUuids, effects?, damage?, mp }`                      |
 | `faserip.statusApplied`     | `applyStatus` **and** `applyRankModifier`. `{ targetUuid, sourceUuid, kind: "status"｜"rankModifier", statusId?, attribute?, chartShift?, effect, refreshed, effectiveRank? }` |
 | `faserip.statusRemoved`     | `{ targetUuid, kind: "status"｜"rankModifier", removed: [effect…] }`                                                                             |
@@ -434,7 +529,7 @@ caller's own check).
 | Operation                                                              | Allowed for                                                                                   |
 | ---------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
 | any read (`get*`)                                                      | anyone who can see the actor                                                                  |
-| `rollFEAT`, `rollPower`, `rollAttack`, `executePower`                  | GM, or the owner of `actorUuid` (dice, dialogs and chat belong to the acting user)            |
+| `rollFEAT`, `rollPower`, `rollAttack`, `rollCombo`, `executePower`     | GM, or the owner of `actorUuid` (dice, dialogs and chat belong to the acting user)            |
 | `applyDamage`, `applyHealing`, `modifyArmor`, `applyStatus`, `applyRankModifier` | GM; the target's owner; **or any user who names a `sourceUuid` they own**       |
 | `removeStatus`, `removeRankModifier`                                   | GM; the target's owner; or the source that applied the effect (matching `sourceUuid`)         |
 | `setActionCounters`                                                    | GM or the actor's owner                                                                       |
@@ -443,6 +538,40 @@ When the caller can't write the target but is authorized by their source actor,
 the request is **relayed to the active GM** (needs socketlib and a connected GM;
 otherwise `NO_ACTIVE_GM`). This mirrors native combat, where an attacker's client
 asks the GM to apply damage to a defender it doesn't own.
+
+### Relay sender identity (fails closed)
+
+The GM authorizes a relayed request against the sender id that **socketlib reports**
+(`this.socketdata.userId`) and nothing else — no user id carried in the request is
+ever used. If socketlib does not report a sender, the request is refused with
+`NOT_AUTHORIZED` (the GM console logs it once). The GM also refuses a relayed
+request when the sender is not a known, currently-connected user, when the sender
+is a GM (GMs write directly and never relay, so a forged GM identity gains
+nothing), or when the executing client is not a GM.
+
+### What GM-side validation does and does not enforce
+
+Enforced on the GM for every relayed request:
+
+- **Who:** the sender is a connected non-GM user who owns the named `sourceUuid`
+  (or owns the target).
+- **Targets:** `targetUuid` must resolve to a FASERIP actor; it can be any actor in
+  the world (there is no range, scene or visibility check).
+- **Shape:** all fields are type-checked; unknown operations are refused.
+- **Repeats:** the same `requestId` runs once.
+
+**Not** enforced: that the request corresponds to a real ability use. The attack
+roll happens on the player's client, so the GM cannot recompute a damage `amount`
+from it, and the relay accepts `amount`, `route`, `bypassArmor`,
+`bypassResistance` and `armorPiercing` as supplied. A player who owns a source
+actor can therefore ask for arbitrary damage to any actor. The system's native
+attack flow has the same property (the attacker's client sends the damage number
+to the defender's owner or the GM), so this API is no looser than the sheet, but it
+is not stricter either. **Do not rely on the relay to stop a player who is
+deliberately sending hand-built requests.** Socket-level sender ids are also
+client-supplied in Foundry (the server does not stamp module socket messages), so a
+modified client can claim to be another player; the GM-identity and offline-user
+checks limit that, but cannot eliminate it.
 
 ---
 
@@ -466,6 +595,7 @@ asks the GM to apply damage to a defender it doesn't own.
 | `STATUS_NOT_FOUND`       | not a registered status condition                                               |
 | `EFFECT_NOT_FOUND`       | no matching effect to remove                                                    |
 | `ACTION_BLOCKED`         | a native rule blocks it (stunned, powers negated, not in this form, weapon not equipped…) |
+| `ILLEGAL_COMBO`          | the combo is not allowed: too long, or karma spent out of order (`details`)    |
 | `INSUFFICIENT_RESOURCES` | not enough Mental Points                                                        |
 | `NOT_SUPPORTED`          | not available for this input (e.g. aura power via `executePower`)               |
 | `INTERNAL_ERROR`         | unexpected failure; see the console                                             |
@@ -516,16 +646,26 @@ degradation on).
   arithmetic and the duplicate protection are tested; the Foundry-facing parts
   (socketlib relay, hook broadcast, document writes, `rollAttack` through the
   defense prompt) are not, and should be exercised in your multiplayer QA.
-- **Sender identity on relayed requests** relies on socketlib reporting the sending
-  user. If a socketlib build doesn't, the GM falls back to the user id carried in the
-  payload (and logs a warning), which a modified client could spoof. Treat the API
-  as no stricter than the system's existing socket handlers in that case.
+- **Relayed requests fail closed** if socketlib does not report the sender (see
+  [Relay sender identity](#relay-sender-identity-fails-closed)). If your socketlib
+  build doesn't expose `this.socketdata.userId`, players' cross-ownership
+  mutations return `NOT_AUTHORIZED` until it does; GMs and owners acting on their
+  own actors are unaffected. Relayed requests are **not** checked against a real
+  ability use (damage amount, bypass flags) — see above.
 - **`rollAttack` / `executePower` (damage) include the defender's native defense
   prompt**, so they resolve only when the defending player (or GM) answers. Targets
   must have a token on the active scene. The attack's outcome is reported from the
   `faserip.damageApplied` events it produced, not from the attack roll itself.
-- **Combo attacks and exhaustion** are not driven by the API; each `rollAttack` is
-  one attack. `countAction` mirrors the sheet's action counting for single attacks.
+- **Combos** (`rollCombo`) take one attack source per combo: no multi-weapon /
+  multi-arm sets, no remote-placed or mass-effect powers, no auras. Combos of
+  healing or effect powers are not combos in the native rules either; use `executePower`.
+- **Combo status is only what the native flow reports.** Each attack's roll total is
+  returned, not its FEAT color or the defender's individual response; the defenders'
+  results are in `damage`.
+- **Where the sheet's own combo behavior is inconsistent, the API picks one** and says
+  so here: exhaustion applies to power combos too (the sheet only applies it to weapon
+  combos and single attacks), and only once an attack was actually rolled (the sheet
+  applies it even to a combo cancelled before its first roll).
 - **`applyHealing` heals the current form only.** There is no "heal inactive form".
 - **Armor values**: `before/after.armor` is the native armor bar (the flat/physical
   value). Per-type armor (magic, mental, fire, …) is in `getDefenses` and
@@ -546,17 +686,20 @@ combat events, use the hooks rather than polling actors.
 
 ## Versioning and compatibility
 
-- API versioning is semantic and separate from the system version.
-  **Patch**: fixes. **Minor**: additive (new functions, new optional fields, new
-  hooks, new error codes). **Major**: breaking.
-- Within a major version: existing functions keep their request fields and result
-  fields; new fields may appear in results, so ignore fields you don't know.
-  `error.code` values you handle will keep their meaning.
-- `api.supports("1.0.0")` is the compatibility check; `capabilities()` is the
-  feature check.
+- The API version is separate from the system version. It stays at `1.0.0` until a
+  first release. After that it changes only when an already-released version is
+  broken in a way that cannot be done backward-compatibly. **Additions and fixes
+  never change it** (new functions, new optional fields, new hooks and new error
+  codes all arrive under the same version).
+- Existing functions keep their request fields and result fields; new fields may
+  appear in results, so ignore fields you don't know. `error.code` values you
+  handle will keep their meaning.
+- Because additions don't change the version, **`capabilities()` is the feature
+  check** (it lists the functions, hooks and error codes this build has).
+  `api.supports(...)` only tells you the contract is compatible.
 - Compatible with Foundry v13 and v14. Tested against the system's own typecheck and
   build; see "Known limitations" for what has not been run live.
 
-| API   | System build                    | Notes                      |
-| ----- | ------------------------------- | -------------------------- |
-| 1.0.0 | first build after FASERIP 1.7.17 | initial release (this doc) |
+| API   | System build                    | Notes                                  |
+| ----- | ------------------------------- | -------------------------------------- |
+| 1.0.0 | first build after FASERIP 1.7.17 | unreleased; in development (this doc) |

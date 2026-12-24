@@ -21,6 +21,7 @@ export const API_HOOKS = [
   "faserip.armorChanged",
   "faserip.featResolved",
   "faserip.powerResolved",
+  "faserip.comboResolved",
   "faserip.statusApplied",
   "faserip.statusRemoved",
   "faserip.formChanged",
@@ -33,13 +34,9 @@ const HOOK_HANDLER = "faseripApiHook";
 const MUTATION_HANDLER = "faseripApiMutation";
 
 let socketRef: any = null;
+let warnedNoSender = false;
 let remoteExecutor:
-  | ((
-      callerUserId: string | null,
-      authenticated: boolean,
-      operation: string,
-      request: any
-    ) => Promise<any>)
+  | ((senderId: string, operation: string, request: any) => Promise<any>)
   | null = null;
 
 /** Called by the dispatcher so socket handlers can execute relayed mutations. */
@@ -53,19 +50,35 @@ export function attachApiSocket(socket: any): void {
   socket.register(HOOK_HANDLER, (name: string, payload: unknown) => {
     (Hooks as any).callAll(name, payload);
   });
-  // socketlib exposes the sender on `this.socketdata.userId`; when a build
-  // does not, the claimed id from the payload is used and flagged as
-  // unauthenticated so the executor can be stricter.
+  // The relay is authorised from the sender id socketlib reports on
+  // `this.socketdata.userId`. There is deliberately NO fallback to an id
+  // carried in the request: if the sender cannot be established the request
+  // is refused, never trusted on its own say-so.
   socket.register(
     MUTATION_HANDLER,
-    async function (
-      this: any,
-      operation: string,
-      request: unknown,
-      claimedUserId: string
-    ) {
-      const senderId: string | undefined =
-        this?.socketdata?.userId ?? this?.userId;
+    async function (this: any, operation: string, request: unknown) {
+      const reported = this?.socketdata?.userId;
+      const senderId =
+        typeof reported === "string" && reported.trim() ? reported : null;
+      if (!senderId) {
+        if (!warnedNoSender) {
+          warnedNoSender = true;
+          console.error(
+            "FASERIP API | Refusing relayed request: socketlib did not report the " +
+              "sender (this.socketdata.userId). Relayed API mutations are disabled " +
+              "until the sender can be identified."
+          );
+        }
+        return {
+          success: false,
+          applied: false,
+          error: {
+            code: API_ERROR_CODES.NOT_AUTHORIZED,
+            message:
+              "The sender of this relayed request could not be identified, so it was refused."
+          }
+        };
+      }
       if (!remoteExecutor) {
         return {
           success: false,
@@ -76,12 +89,7 @@ export function attachApiSocket(socket: any): void {
           }
         };
       }
-      return remoteExecutor(
-        senderId ?? claimedUserId ?? null,
-        !!senderId,
-        operation,
-        request
-      );
+      return remoteExecutor(senderId, operation, request);
     }
   );
 }
@@ -109,9 +117,7 @@ export async function relayMutationToGM(
     MUTATION_HANDLER,
     gm.id,
     operation,
-    request,
-    // @ts-expect-error - Foundry game globals
-    game.user.id
+    request
   );
 }
 
