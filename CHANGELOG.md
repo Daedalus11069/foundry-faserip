@@ -10,6 +10,13 @@ All notable changes to the FASERIP system will be documented in this file.
 
 ### Added
 
+#### Integration API: native combos
+
+- `getAttackOptions`, `previewCombo`, `rollCombo`, `cancelCombo` and the `faserip.comboResolved` hook expose the sheet's combo workflow through the API
+- The combo rules (maximum length, per-attack penalty, exhaustion, karma prices) moved from `ActionOptionsDialog.vue` into `combat/combo-rules.ts`; the dialog and the API now share them
+- `executeComboSequence` additionally reports per-attack records and can be cancelled between attacks; `applyExhaustionStun` and `mergePendingDamages` are now shared helpers
+- Fixed: `rollAttack` / `executePower` accepted `targetArmorOnly` without the armor-targeting talent/setting and without its chart-shift penalty
+
 #### Integration API (`game.faserip.api`, v1.0.0)
 
 - Versioned, asynchronous, non-throwing API for other modules - see [API.md](API.md)

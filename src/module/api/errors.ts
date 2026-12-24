@@ -35,6 +35,8 @@ export const API_ERROR_CODES = {
   EFFECT_NOT_FOUND: "EFFECT_NOT_FOUND",
   /** A native rule blocks the action (stunned, powers negated, ...). */
   ACTION_BLOCKED: "ACTION_BLOCKED",
+  /** A combo the native rules do not allow (too long, karma spent out of order). */
+  ILLEGAL_COMBO: "ILLEGAL_COMBO",
   /** Not enough of a resource (Mental Points, karma). */
   INSUFFICIENT_RESOURCES: "INSUFFICIENT_RESOURCES",
   /** The operation is not available for this input. */

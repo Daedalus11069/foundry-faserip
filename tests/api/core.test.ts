@@ -3,6 +3,8 @@ import { adjustArmor } from "../../src/module/api/armor";
 import { applyDamageToActor } from "../../src/module/utils/damage-application";
 import { runOnce, clearIdempotencyCache } from "../../src/module/api/idempotency";
 import { attachApiSocket, setRemoteExecutor } from "../../src/module/api/hooks";
+import { RANK_ORDER, RANK_VALUES, applyChartShift } from "../../src/module/enums";
+import * as rules from "../../src/module/combat/combo-rules";
 import { vetRelaySender } from "../../src/module/api/relay-auth";
 
 let failed = 0;
@@ -167,6 +169,64 @@ const main = async () => {
     g.game = { ...g.game, user: { isGM: false, id: "p1" } };
     eq("non-GM client refuses to execute relays", vet("p1"), "NOT_AUTHORIZED");
     console.error = realErr;
+  }
+
+  // ---- combo rules: identical to the attack dialog's original formulas ----
+  {
+    // Reference copies of the formulas as they were inlined in ActionOptionsDialog.vue
+    const refMax = (base: any, talentCS: number, manual: number, before: number) => {
+      const idx = RANK_ORDER.indexOf(base);
+      if (idx === -1) return 1;
+      const eff = Math.max(0, Math.min(RANK_ORDER.length - 1, idx + talentCS + manual));
+      return Math.max(1, eff - 1 - before);
+    };
+    const refPenalty = (before: number, count: number, i: number) =>
+      count === 1 ? (before === 0 ? 0 : -(before + 1)) : -(before + (i + 1));
+    const refRank = (base: any, pen: number, cs: number, talent: number, manual: number) =>
+      applyChartShift(base, pen + cs + talent + manual);
+    const refShiftCost = (base: any, pen: number, talent: number, shifts: number) => {
+      const eff = applyChartShift(base, pen + talent);
+      const shifted = applyChartShift(eff, shifts);
+      return Math.max(10, Math.abs((RANK_VALUES[shifted] || 6) - (RANK_VALUES[eff] || 6)));
+    };
+    const refExhausts = (base: any, count: number, talent: number, manual: number, before: number) => {
+      for (let i = 0; i < count; i++) {
+        if (RANK_ORDER.indexOf(refRank(base, refPenalty(before, count, i), 0, talent, manual)) <= 2) return true;
+      }
+      return false;
+    };
+
+    let mismatches = 0, checked = 0;
+    const note = (what: string, a: any, b: any) => { checked++; if (a !== b) { mismatches++; if (mismatches < 6) console.log("   mismatch", what, a, b); } };
+    for (const base of RANK_ORDER) for (const talent of [-2, 0, 1, 3]) for (const manual of [-3, 0, 2]) for (const before of [0, 1, 2]) {
+      const max = rules.maxComboCount(base, { talentCS: talent, manualShift: manual, actionsBefore: before });
+      note(`max ${base}`, max, refMax(base, talent, manual, before));
+      for (let count = 1; count <= Math.min(max + 1, 6); count++) {
+        note(`exhausts ${base}`, rules.comboExhausts(base, count, { talentCS: talent, manualShift: manual, actionsBefore: before }), refExhausts(base, count, talent, manual, before));
+        for (let i = 0; i < count; i++) {
+          const pen = rules.attackPenalty(before, count, i);
+          note("penalty", pen, refPenalty(before, count, i));
+          for (const cs of [0, 2]) note("rank", rules.effectiveAttackRank(base, { penalty: pen, columnShifts: cs, talentCS: talent, manualShift: manual }), refRank(base, pen, cs, talent, manual));
+          for (const shifts of [1, 3, 5]) {
+            note("preRollCost", rules.preRollKarmaCost(base, pen, talent, shifts), refShiftCost(base, pen, talent, shifts));
+            note("damageRankShiftCost", rules.damageRankShiftCost(base, pen, talent, shifts), refShiftCost(base, pen, talent, shifts));
+          }
+        }
+      }
+    }
+    eq(`combo rules match the dialog's formulas (${checked} comparisons)`, mismatches, 0);
+    eq("post-roll cost: min 10, else 1:1", [rules.postRollKarmaCost(0), rules.postRollKarmaCost(4), rules.postRollKarmaCost(35)], [0, 10, 35]);
+    eq("damage bonus cost: min 10, else 1:1", [rules.damageBonusCost(0), rules.damageBonusCost(7), rules.damageBonusCost(40)], [0, 10, 40]);
+    const k = (c: number, r: number, d: number, b: number) => ({ columnShifts: c, resultShift: r, damageRankShift: d, damageBonus: b });
+    eq("later karma needs first-attack karma", [
+      rules.karmaStartsOnFirstAttack([k(0, 0, 0, 0), k(1, 0, 0, 0)]),
+      rules.karmaStartsOnFirstAttack([k(0, 0, 0, 10), k(1, 0, 0, 0)]),
+      rules.karmaStartsOnFirstAttack([k(0, 0, 0, 0), k(0, 0, 0, 0)])
+    ], [false, true, true]);
+    // Feeble floor: a Typical-ranked attacker's longest first-turn combo
+    const typical = RANK_ORDER.indexOf("typical" as any);
+    eq("max combo is the rank index above Feeble", rules.maxComboCount("typical" as any, { actionsBefore: 0 }), Math.max(1, typical - 1));
+    eq("prior actions shorten the combo", rules.maxComboCount("typical" as any, { actionsBefore: 1 }), Math.max(1, typical - 2));
   }
 
   console.log(failed ? `\n${failed} FAILED` : "\nall passed");

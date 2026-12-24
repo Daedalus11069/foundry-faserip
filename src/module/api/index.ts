@@ -28,11 +28,17 @@ import {
 } from "./state";
 import { listStatuses } from "./effects";
 import { executePower, rollAttack, rollFeat, rollPower } from "./rolls";
+import { cancelCombo, getAttackOptions, previewCombo, rollCombo } from "./combo";
 import { DamageType } from "../enums";
 import { ATTRIBUTE_KEYS } from "../utils/stat-debuffs";
 import { isActorDead, isActorUnconscious } from "../utils/damage-application";
 
 /** Semantic version of the API contract (independent of the system version). */
+/**
+ * Stays 1.0.0 until a first release. After that it changes only when a released
+ * version is broken in a way that cannot be done backward-compatibly; additions
+ * and fixes never change it. Use capabilities() to detect what a build offers.
+ */
 export const API_VERSION = "1.0.0";
 
 const [MAJOR, MINOR, PATCH] = API_VERSION.split(".").map(Number);
@@ -81,6 +87,10 @@ const FUNCTIONS: Record<string, { tier: 1 | 2; mutates: boolean; runsOn: string 
   rollFEAT: { tier: 1, mutates: true, runsOn: "caller (must own the actor)" },
   rollPower: { tier: 1, mutates: true, runsOn: "caller (must own the actor)" },
   rollAttack: { tier: 1, mutates: true, runsOn: "caller (must own the actor)" },
+  getAttackOptions: { tier: 2, mutates: false, runsOn: "caller" },
+  previewCombo: { tier: 2, mutates: false, runsOn: "caller" },
+  rollCombo: { tier: 2, mutates: true, runsOn: "caller (must own the actor)" },
+  cancelCombo: { tier: 2, mutates: false, runsOn: "client that started the combo" },
   applyDamage: { tier: 1, mutates: true, runsOn: "caller, or GM relay" },
   applyHealing: { tier: 1, mutates: true, runsOn: "caller, or GM relay" },
   modifyArmor: { tier: 1, mutates: true, runsOn: "caller, or GM relay" },
@@ -170,6 +180,12 @@ function createApi() {
     rollFEAT: roll("rollFEAT", rollFeat),
     rollPower: roll("rollPower", rollPower),
     rollAttack: roll("rollAttack", rollAttack),
+
+    /* — Native combos — */
+    getAttackOptions: read(getAttackOptions),
+    previewCombo: read(previewCombo),
+    rollCombo: roll("rollCombo", rollCombo),
+    cancelCombo: read(cancelCombo),
     applyDamage: mutate("applyDamage"),
     applyHealing: mutate("applyHealing"),
     modifyArmor: mutate("modifyArmor"),

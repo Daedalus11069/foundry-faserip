@@ -67,6 +67,7 @@ import { VueDialog } from "../../applications/vue-dialog";
 import ArmorSelectionDialog from "../../applications/dialogs/ArmorSelectionDialog.vue";
 import {
   getActionsThisTurn,
+  applyExhaustionStun,
   addActionsThisTurn
 } from "../../utils/turn-actions-tracker";
 import { applyHealingToActor } from "../../utils/damage-application";
@@ -118,15 +119,6 @@ function getDefenderTemporaryModifiers() {
   const targets = Array.from(game.user?.targets || []) as Token[];
   const defenderActor = targets[0]?.actor;
   return defenderActor ? snapshotTemporaryModifiers(defenderActor) : [];
-}
-
-// Exhaustion (reaching Poor Endurance or below) only stuns and blocks
-// dodging within an active combat encounter - outside combat there's no
-// round for the stun to last for or dodge to lose, so skip it entirely.
-async function applyExhaustionStun(actorRef: FaseripActor) {
-  if (!(game as any).combat) return;
-  await (actorRef as any).toggleStatusEffect("stun", { active: true });
-  await (actorRef as any).setFlag("faserip", "exhaustionStun", true);
 }
 
 const forms = computed(() => reactiveActor.system.forms || []);

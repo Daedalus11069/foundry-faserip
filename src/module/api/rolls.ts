@@ -34,6 +34,7 @@ import {
   type AttributeKey
 } from "../utils/stat-debuffs";
 import { getPowerChartShift, isPowersNegated } from "../utils/power-negation";
+import { getArmorTargetingAccess } from "../utils/armor-targeting";
 import {
   getActionBlockReason,
   getPowerBlockReason
@@ -163,11 +164,11 @@ function describeFeat(
 
 /* ───────────────────────────── shared pieces ───────────────────────────── */
 
-function normName(s: string): string {
+export function normName(s: string): string {
   return s.toLowerCase().replace(/[\s_-]+/g, "");
 }
 
-function resolveTalents(actor: FaseripActor, names: string[] | undefined) {
+export function resolveTalents(actor: FaseripActor, names: string[] | undefined) {
   const owned: any[] = (actor.system as any).talents ?? [];
   const found: string[] = [];
   let cs = 0;
@@ -190,7 +191,7 @@ function parseDifficulty(req: Record<string, any>): Color {
   return optEnum(req, "difficulty", COLORS) ?? "yellow";
 }
 
-function parseKarma(req: Record<string, any>) {
+export function parseKarma(req: Record<string, any>) {
   const k = req.karma;
   if (k === undefined || k === null) return { columnShifts: 0, resultShift: 0 };
   if (typeof k !== "object" || Array.isArray(k)) {
@@ -238,7 +239,7 @@ async function rollWithOptions(
   );
 }
 
-function ids(req: Record<string, any>, actor: FaseripActor) {
+export function ids(req: Record<string, any>, actor: FaseripActor) {
   return {
     requestId: (req.requestId as string | undefined) ?? null,
     origin: (req.origin as string | undefined) ?? null,
@@ -303,7 +304,7 @@ export async function rollFeat(req: Record<string, any>) {
 
 /* ───────────────────────────── powers ───────────────────────────── */
 
-function findPower(actor: FaseripActor, req: Record<string, any>): any {
+export function findPower(actor: FaseripActor, req: Record<string, any>): any {
   const powers: any[] = (actor.system as any).powers ?? [];
   const id = optString(req, "powerId");
   const name = optString(req, "powerName");
@@ -332,7 +333,7 @@ function findPower(actor: FaseripActor, req: Record<string, any>): any {
 }
 
 /** Everything that must hold before a power may be used, with structured errors. */
-function assertPowerUsable(actor: FaseripActor, power: any, withMp: boolean) {
+export function assertPowerUsable(actor: FaseripActor, power: any, withMp: boolean) {
   const system = actor.system as any;
   const formId = system.currentFormId;
   if (power.formIds?.length && !power.formIds.includes(formId)) {
@@ -372,7 +373,7 @@ function assertPowerUsable(actor: FaseripActor, power: any, withMp: boolean) {
   return { mpCost };
 }
 
-async function spendMp(
+export async function spendMp(
   actor: FaseripActor,
   cost: number
 ): Promise<{ spent: number; remaining: number | null }> {
@@ -395,7 +396,7 @@ async function spendMp(
   return { spent: cost, remaining: next };
 }
 
-function powerSummary(power: any) {
+export function powerSummary(power: any) {
   const rank = stringToRank(power.rank);
   return {
     id: power.id as string,
@@ -404,6 +405,35 @@ function powerSummary(power: any) {
     value: (power.value || RANK_VALUES[rank] || 6) as number,
     effectType: (power.effectType ?? "none") as string
   };
+}
+
+/** The attribute a damage power attacks with (the sheet's mapping). */
+export function powerAttackAttribute(
+  power: any
+): (typeof ATTACK_ATTRIBUTES)[number] {
+  return power.attackType === "melee"
+    ? "fighting"
+    : power.attackType === "psyche"
+      ? "psyche"
+      : power.attackType === "strength"
+        ? "strength"
+        : "agility";
+}
+
+/** Powers that need canvas interaction and cannot run through the API. */
+export function assertPowerRunnable(power: any): void {
+  if (
+    power.isAura ||
+    power.blendIn ||
+    power.massEffect?.enabled ||
+    power.areaOfEffect?.remote
+  ) {
+    throw new ApiError(
+      API_ERROR_CODES.NOT_SUPPORTED,
+      `${power.name} is an aura, Blend In, mass-effect or remote-placed power and needs canvas interaction; use it from the character sheet.`,
+      { powerId: power.id }
+    );
+  }
 }
 
 /** rollPower - the power's own FEAT (its rank), with native blocking rules and MP cost. */
@@ -446,13 +476,13 @@ export async function rollPower(req: Record<string, any>) {
 
 /* ───────────────────────────── targets ───────────────────────────── */
 
-interface ResolvedTarget {
+export interface ResolvedTarget {
   actor: FaseripActor;
   uuid: string;
   token: any | null;
 }
 
-async function resolveTargets(
+export async function resolveTargets(
   req: Record<string, any>
 ): Promise<ResolvedTarget[]> {
   const single = optString(req, "targetUuid");
@@ -470,7 +500,7 @@ async function resolveTargets(
   return out;
 }
 
-function requireTokens(targets: ResolvedTarget[]) {
+export function requireTokens(targets: ResolvedTarget[]) {
   const missing = targets.filter(t => !t.token);
   if (missing.length) {
     throw new ApiError(
@@ -483,8 +513,29 @@ function requireTokens(targets: ResolvedTarget[]) {
 
 /* ───────────────────────────── attacks ───────────────────────────── */
 
+/**
+ * Armor targeting ("sunder") is gated by a world setting and usually a talent,
+ * and costs chart shifts on the attack roll. The sheet's dialog enforces both
+ * before the attack starts; the API must too.
+ */
+export function resolveArmorTargeting(
+  actor: FaseripActor,
+  requested: boolean | undefined
+): { targetArmorOnly: boolean; penalty: number } {
+  if (!requested) return { targetArmorOnly: false, penalty: 0 };
+  const access = getArmorTargetingAccess(actor);
+  if (!access.allowed) {
+    throw new ApiError(
+      API_ERROR_CODES.ACTION_BLOCKED,
+      access.reason ?? "Targeting armor is not available.",
+      { reason: "armorTargeting" }
+    );
+  }
+  return { targetArmorOnly: true, penalty: access.penalty };
+}
+
 /** Collect faserip.damageApplied events for the targets while `run` executes. */
-async function observeDamage<T>(
+export async function observeDamage<T>(
   targetUuids: Set<string>,
   run: () => Promise<T>
 ) {
@@ -503,7 +554,7 @@ async function observeDamage<T>(
   }
 }
 
-function summariseDamageEvents(events: any[]) {
+export function summariseDamageEvents(events: any[]) {
   return events.map(e => ({
     targetUuid: e.targetUuid,
     requestId: e.requestId,
@@ -515,7 +566,7 @@ function summariseDamageEvents(events: any[]) {
   }));
 }
 
-function assertCanAttack(actor: FaseripActor, attribute: string) {
+export function assertCanAttack(actor: FaseripActor, attribute: string) {
   const blocking = ((actor.system as any)?.powers ?? []).find(
     (p: any) => p.armorBlocksAttacks && isArmorPowerActive(p)
   );
@@ -539,47 +590,47 @@ function assertCanAttack(actor: FaseripActor, attribute: string) {
 }
 
 /** Mirror the sheet: a completed attack counts toward the multiple-action penalty (combat only). */
-async function countAction(actor: FaseripActor, count: number) {
+export async function countAction(actor: FaseripActor, count: number) {
   if (!(game as any).combat || count <= 0) return;
   const system: any = actor.system;
   addActionsThisTurn(system, count);
   await actor.update({ "system.actionsThisTurn": system.actionsThisTurn } as any);
 }
 
-const ATTACK_ATTRIBUTES = ["fighting", "agility", "strength", "psyche"] as const;
-const ATTACK_TYPE: Record<string, AttackData["attackType"]> = {
+export const ATTACK_ATTRIBUTES = ["fighting", "agility", "strength", "psyche"] as const;
+export const ATTACK_TYPE: Record<string, AttackData["attackType"]> = {
   fighting: "melee",
   agility: "ranged",
   strength: "strength",
   psyche: "psyche"
 };
 
-/**
- * rollAttack - a native attack against `targetUuids` (tokens on the active
- * scene): the attack FEAT, the defender's native defense prompt, damage by
- * the Universal Table, and application through the native damage pipeline.
- *
- *   - `weaponId`: attack with an equipped weapon item (its stat, damage rank,
- *     damage types, armor piercing and on-hit effects).
- *   - `powerId` / `powerName`: same as executePower for a damage power.
- *   - otherwise an unarmed/attribute attack: `attribute` (default "fighting")
- *     with damage at the actor's Strength (or Psyche) rank, or `damageRank`.
- *
- * Because the defender decides how to defend, this resolves only when the
- * native defense flow has finished.
- */
-export async function rollAttack(req: Record<string, any>) {
-  if (optString(req, "powerId") || optString(req, "powerName")) {
-    return executePower(req);
-  }
-  const actor = await resolveActor(req.actorUuid, "actorUuid");
-  assertOwnsForRoll("rollAttack", actor);
-  const system = actor.system as any;
-  const targets = await resolveTargets(req);
-  requireTokens(targets);
-  const talents = resolveTalents(actor, optStringArray(req, "talents"));
-  const karma = parseKarma(req);
+/** The attack an actor would make with a weapon / unarmed / raw attribute, as the sheet would build it. */
+export interface AttackSource {
+  kind: "weapon" | "power" | "attribute";
+  id: string | null;
+  label: string;
+  attribute: (typeof ATTACK_ATTRIBUTES)[number];
+  attackType: AttackData["attackType"];
+  /** Rank the attack dialog and roll start from (the attribute's form rank, or a power's rank). */
+  baseRank: Rank;
+  damageRank: Rank | null;
+  damageTypes: string[];
+  armorPiercing: string | null;
+  multiHit: boolean;
+  effects: Partial<EffectsData>;
+  talentNames: string[];
+  /** Raw column shift from talents (the dialog uses it as is; the attack only passes positive values on). */
+  talentCS: number;
+}
 
+/** Weapon (equipped item), unarmed or raw attribute attack - the sheet's non-power attack. */
+export function resolveAttackSource(
+  actor: FaseripActor,
+  req: Record<string, any>
+): AttackSource {
+  const system = actor.system as any;
+  const talents = resolveTalents(actor, optStringArray(req, "talents"));
   let attribute = (optEnum(req, "attribute", ATTACK_ATTRIBUTES) ??
     "fighting") as (typeof ATTACK_ATTRIBUTES)[number];
   let attackType: AttackData["attackType"] = ATTACK_TYPE[attribute];
@@ -658,6 +709,65 @@ export async function rollAttack(req: Record<string, any>) {
     }
   }
 
+  return {
+    kind: weaponId ? "weapon" : "attribute",
+    id: weaponId ?? null,
+    label,
+    attribute,
+    attackType,
+    baseRank: rankOf(attribute),
+    damageRank,
+    damageTypes,
+    armorPiercing,
+    multiHit,
+    effects,
+    talentNames,
+    talentCS
+  };
+}
+
+/**
+ * rollAttack - a native attack against `targetUuids` (tokens on the active
+ * scene): the attack FEAT, the defender's native defense prompt, damage by
+ * the Universal Table, and application through the native damage pipeline.
+ *
+ *   - `weaponId`: attack with an equipped weapon item (its stat, damage rank,
+ *     damage types, armor piercing and on-hit effects).
+ *   - `powerId` / `powerName`: same as executePower for a damage power.
+ *   - otherwise an unarmed/attribute attack: `attribute` (default "fighting")
+ *     with damage at the actor's Strength (or Psyche) rank, or `damageRank`.
+ *
+ * Because the defender decides how to defend, this resolves only when the
+ * native defense flow has finished.
+ */
+export async function rollAttack(req: Record<string, any>) {
+  if (optString(req, "powerId") || optString(req, "powerName")) {
+    return executePower(req);
+  }
+  const actor = await resolveActor(req.actorUuid, "actorUuid");
+  assertOwnsForRoll("rollAttack", actor);
+  const targets = await resolveTargets(req);
+  requireTokens(targets);
+  const karma = parseKarma(req);
+  const source = resolveAttackSource(actor, req);
+  const {
+    attribute,
+    attackType,
+    damageTypes,
+    armorPiercing,
+    multiHit,
+    label,
+    effects,
+    talentCS,
+    talentNames
+  } = source;
+  const damageRank = source.damageRank as Rank;
+  const system = actor.system as any;
+  const sunder = resolveArmorTargeting(
+    actor,
+    optBoolean(req, "targetArmorOnly")
+  );
+
   assertCanAttack(actor, attribute);
 
   const attackData: AttackData = {
@@ -671,13 +781,15 @@ export async function rollAttack(req: Record<string, any>) {
     damageType: damageTypes[0],
     damageTypes,
     armorPiercing,
-    targetArmorOnly: optBoolean(req, "targetArmorOnly") || undefined,
+    targetArmorOnly: sunder.targetArmorOnly || undefined,
     talentNames: talentNames.length ? talentNames : undefined,
     talentCS: talentCS > 0 ? talentCS : undefined,
     // Preset karma values keep the native attack-options dialog from opening
     karmaColumnShifts: karma.columnShifts,
     karmaResultShift: karma.resultShift,
-    manualChartShift: optNumber(req, "chartShift", { integer: true }) ?? 0,
+    // Targeting armor costs chart shifts, exactly as in the sheet's dialog
+    manualChartShift:
+      (optNumber(req, "chartShift", { integer: true }) ?? 0) - sunder.penalty,
     damageRankBump: 0,
     multiHit,
     actionsBeforeThisCombo: getActionsThisTurn(system),
@@ -767,18 +879,7 @@ export async function executePower(req: Record<string, any>) {
   const actor = await resolveActor(req.actorUuid, "actorUuid");
   assertOwnsForRoll("executePower", actor);
   const power = findPower(actor, req);
-  if (
-    power.isAura ||
-    power.blendIn ||
-    power.massEffect?.enabled ||
-    power.areaOfEffect?.remote
-  ) {
-    throw new ApiError(
-      API_ERROR_CODES.NOT_SUPPORTED,
-      `${power.name} is an aura, Blend In, mass-effect or remote-placed power and needs canvas interaction; use it from the character sheet.`,
-      { powerId: power.id }
-    );
-  }
+  assertPowerRunnable(power);
   const { mpCost } = assertPowerUsable(
     actor,
     power,
@@ -805,16 +906,13 @@ export async function executePower(req: Record<string, any>) {
 
   /* — damage powers: the native attack flow — */
   if (effectType === "damage") {
-    const attribute =
-      power.attackType === "melee"
-        ? "fighting"
-        : power.attackType === "psyche"
-          ? "psyche"
-          : power.attackType === "strength"
-            ? "strength"
-            : "agility";
+    const attribute = powerAttackAttribute(power);
     assertCanAttack(actor, attribute);
     requireTokens(targets);
+    const sunder = resolveArmorTargeting(
+      actor,
+      optBoolean(req, "targetArmorOnly")
+    );
     const damageTypes: string[] = power.damageTypes?.length
       ? power.damageTypes
       : power.damageType && power.damageType !== "none"
@@ -835,9 +933,9 @@ export async function executePower(req: Record<string, any>) {
       talentCS: baseCS > 0 ? baseCS : undefined,
       karmaColumnShifts: karma.columnShifts,
       karmaResultShift: karma.resultShift,
-      manualChartShift: manual,
+      manualChartShift: manual - sunder.penalty,
       damageRankBump: 0,
-      targetArmorOnly: optBoolean(req, "targetArmorOnly") || undefined,
+      targetArmorOnly: sunder.targetArmorOnly || undefined,
       multiHit: !!power.multiHit,
       armorPiercing: power.armorPiercing,
       leechPercent: power.leechPercent || undefined,

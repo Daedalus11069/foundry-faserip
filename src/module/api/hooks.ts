@@ -21,6 +21,7 @@ export const API_HOOKS = [
   "faserip.armorChanged",
   "faserip.featResolved",
   "faserip.powerResolved",
+  "faserip.comboResolved",
   "faserip.statusApplied",
   "faserip.statusRemoved",
   "faserip.formChanged",

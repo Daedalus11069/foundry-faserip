@@ -45,6 +45,19 @@ export async function resetActionsThisTurn(actor: any): Promise<void> {
 }
 
 /**
+ * Exhaustion (reaching Poor Endurance or below) only stuns and blocks
+ * dodging within an active combat encounter - outside combat there's no
+ * round for the stun to last for or dodge to lose, so skip it entirely.
+ * Returns whether the stun was applied.
+ */
+export async function applyExhaustionStun(actor: any): Promise<boolean> {
+  if (!(game as any).combat) return false;
+  await actor.toggleStatusEffect("stun", { active: true });
+  await actor.setFlag("faserip", "exhaustionStun", true);
+  return true;
+}
+
+/**
  * Clear exhaustion stuns from all combatants — they last one round only.
  * Called from the updateCombat hook in faserip.ts (keyed on changes.round,
  * like tickTemporaryModifiers) rather than Foundry's native "combatRound"
